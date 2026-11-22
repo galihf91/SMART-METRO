@@ -10963,7 +10963,7 @@ def tanya_deepseek_stream(pertanyaan, riwayat=None):
 
     pesan = [{"role": "system", "content": buat_prompt_sistem(konteks)}]
     
-    if mode_instant:
+    if mode_respons == "⚡ Instant":
         pesan.append({
             "role": "system",
             "content": (
