@@ -366,147 +366,44 @@ def get_or_create_uttp_timbangan(
     no_seri,
     kapasitas_max,
     lokasi="Perusahaan",
+    uttp_id=None,
 ):
-    """
-    Cari atau buat UTTP Timbangan.
-
-    Nomor seri DAN model BOLEH kosong.
-
-    Kunci pencocokan:
-    - no_seri terisi -> jenis_uttp + nomor_seri
-    - no_seri kosong -> jenis_uttp + merk + tipe + kapasitas
-                        + perusahaan_id
-      (supaya alat BERBEDA tidak saling menimpa)
-    """
-
     nama_alat = str(nama_alat or "Timbangan").strip()
     merek = str(merek or "").strip()
     model = str(model or "").strip()
     lokasi = str(lokasi or "Perusahaan").strip()
-
     no_seri = _seri_bersih(no_seri)
-
     kapasitas_teks = str(kapasitas_max)
-    kapasitas_angka = _ke_angka(kapasitas_max)
-    perusahaan_teks = str(perusahaan_id or "")
 
-    # =====================================================
-    # AMBIL SEMUA KANDIDAT DENGAN JENIS ALAT SAMA
-    # =====================================================
-    response = (
-        supabase
-        .table("uttp")
-        .select("*")
-        .eq("jenis_uttp", nama_alat)
-        .execute()
-    )
+    data_uttp = {
+        "perusahaan_id": perusahaan_id,
+        "jenis_uttp": nama_alat,
+        "merk": merek,
+        "tipe": model,
+        "nomor_seri": no_seri,
+        "kapasitas": kapasitas_teks,
+        "lokasi": lokasi,
+        "status": "aktif",
+    }
 
-    kandidat = []
-
-    for row in (response.data or []):
-        seri_row = _seri_bersih(row.get("nomor_seri"))
-
-        # ---------- Kasus 1: pakai nomor seri ----------
-        if no_seri:
-            if seri_row == no_seri:
-                kandidat.append(row)
-            continue
-
-        # ---------- Kasus 2: tanpa nomor seri ----------
-        if seri_row:
-            # baris ini punya serial -> bukan pasangan kita
-            continue
-
-        if (
-            str(row.get("merk") or "").strip().upper()
-            == merek.upper()
-            and str(row.get("tipe") or "").strip().upper()
-            == model.upper()
-            and abs(
-                _ke_angka(row.get("kapasitas")) - kapasitas_angka
-            ) < 1e-9
-            and str(row.get("perusahaan_id") or "")
-            == perusahaan_teks
-        ):
-            kandidat.append(row)
-
-    # =====================================================
-    # SUDAH ADA -> UPDATE IDENTITAS
-    # =====================================================
-    if kandidat:
-
-        def skor_kecocokan(row):
-            nilai = 0
-
-            if str(row.get("perusahaan_id") or "") == perusahaan_teks:
-                nilai += 4
-
-            if (
-                str(row.get("merk") or "").strip().upper()
-                == merek.upper()
-            ):
-                nilai += 2
-
-            if (
-                str(row.get("tipe") or "").strip().upper()
-                == model.upper()
-            ):
-                nilai += 2
-
-            if (
-                abs(
-                    _ke_angka(row.get("kapasitas"))
-                    - kapasitas_angka
-                )
-                < 1e-9
-            ):
-                nilai += 1
-
-            return nilai
-
-        kandidat.sort(key=skor_kecocokan, reverse=True)
-        uttp_id = kandidat[0]["id"]
-
+    if uttp_id:
         (
             supabase
             .table("uttp")
-            .update({
-                "perusahaan_id": perusahaan_id,
-                "merk": merek,
-                "tipe": model,
-                "nomor_seri": no_seri,
-                "kapasitas": kapasitas_teks,
-                "lokasi": lokasi,
-                "status": "aktif",
-            })
+            .update(data_uttp)
             .eq("id", uttp_id)
             .execute()
         )
-
         return uttp_id
 
-    # =====================================================
-    # BELUM ADA -> BUAT BARU
-    # =====================================================
     response = (
         supabase
         .table("uttp")
-        .insert({
-            "perusahaan_id": perusahaan_id,
-            "jenis_uttp": nama_alat,
-            "merk": merek,
-            "tipe": model,
-            "nomor_seri": no_seri,
-            "kapasitas": kapasitas_teks,
-            "lokasi": lokasi,
-            "status": "aktif",
-        })
+        .insert(data_uttp)
         .execute()
     )
 
     return response.data[0]["id"]
-
-
 
 def build_data_pengujian_timbangan(data):
     """
@@ -914,7 +811,14 @@ def simpan_pengujian_timbangan_ke_supabase(data):
             "lokasi",
             "Perusahaan"
         ),
+        uttp_id=(
+            data.get("uttp_id")
+            or st.session_state.get("tb_uttp_id_aktif")
+        ),
     )
+
+    st.session_state["tb_uttp_id_aktif"] = uttp_id
+
 
     # =====================================================
     # 4. SUSUN JSON DATA PENGUJIAN
@@ -10294,7 +10198,7 @@ def run():
                 filter_kolom="jenis_uttp",
                 filter_nilai=sorted(jenis_timbangan),
             )
-
+            
             if not daftar_uttp:
                 st.info(
                     "Belum ada data Timbangan "
@@ -10403,7 +10307,7 @@ def run():
                     "perusahaan_id"
                 ) == perusahaan_id
             ]
-    
+            
             if not daftar_alat:
                 st.info(
                     "Belum ada Timbangan "
@@ -10461,9 +10365,11 @@ def run():
                     lambda kelompok=kelompok: (
                         supabase.table("pengujian")
                         .select(
-                            "id,uttp_id,nomor_sertifikat,"
+                            "id,uttp_id,nomor_order,"
+                            "nomor_sertifikat,"
                             "tanggal_pengujian"
                         )
+
                         .in_("uttp_id", kelompok)
                         .order("id")
                     )
@@ -10482,9 +10388,11 @@ def run():
                 hasil = (
                     supabase.table("pengujian")
                     .select(
-                        "id,uttp_id,nomor_sertifikat,"
+                        "id,uttp_id,nomor_order,"
+                        "nomor_sertifikat,"
                         "tanggal_pengujian"
                     )
+
                     .in_("id", kelompok)
                     .execute()
                     .data or []
@@ -10520,27 +10428,52 @@ def run():
                 ]
 
                 if daftar:
-                    terbaru = max(
-                        daftar,
-                        key=lambda p: (
-                            str(p.get("tanggal_pengujian") or ""),
-                            int(p["id"])
-                        )
+                    daftar_sertifikat = sorted({
+                        str(
+                            p.get("nomor_sertifikat") or ""
+                        ).strip()
+                        for p in daftar
+                        if str(
+                            p.get("nomor_sertifikat") or ""
+                        ).strip()
+                    })
+
+                    skhp_by_uttp[alat_id] = (
+                        ", ".join(daftar_sertifikat)
+                        if daftar_sertifikat
+                        else "-"
                     )
-                    skhp_by_uttp[alat_id] = terbaru[
-                        "nomor_sertifikat"
-                    ]
+
 
             # =====================================================
-            # 5. PILIH ALAT
+            # 5. PILIH TIMBANGAN / SERTIFIKAT
             # =====================================================
-            alat_map = {}
-    
-            for alat_item in daftar_alat:
-    
-                nomor_skhp = skhp_by_uttp.get(
-                    alat_item["id"], "-"
+            uttp_by_id = {
+                item["id"]: item
+                for item in daftar_alat
+            }
+
+            opsi_sertifikat = {}
+            label_sertifikat = {}
+
+            daftar_pengujian_alat = sorted(
+                kandidat_pengujian.values(),
+                key=lambda p: (
+                    str(p.get("nomor_order") or ""),
+                    str(p.get("nomor_sertifikat") or ""),
+                    int(p.get("id") or 0),
+                ),
+            )
+
+            for p in daftar_pengujian_alat:
+                alat_item = uttp_by_id.get(
+                    p.get("uttp_id")
                 )
+
+                if not alat_item:
+                    continue
+
+                pengujian_id = p.get("id")
 
                 label = (
                     f"{alat_item.get('jenis_uttp') or '-'} | "
@@ -10548,40 +10481,57 @@ def run():
                     f"{alat_item.get('tipe') or '-'} | "
                     f"No. Seri: "
                     f"{alat_item.get('nomor_seri') or '-'} | "
-                    f"SKHP: {nomor_skhp}"
+                    f"No. Order: "
+                    f"{p.get('nomor_order') or '-'} | "
+                    f"SKHP: {p.get('nomor_sertifikat') or '-'}"
                 )
 
-    
-                alat_map[
-                    label
-                ] = alat_item
-    
-            alat_terpilih_label = (
-                st.selectbox(
-                    "Pilih Timbangan",
-                    options=list(
-                        alat_map.keys()
-                    ),
-                    index=None,
-                    placeholder=(
-                        "Pilih Timbangan..."
-                    ),
-                    key="tb_riwayat_alat"
-                )
+                opsi_sertifikat[pengujian_id] = {
+                    "alat": alat_item,
+                    "pengujian": p,
+                }
+
+                label_sertifikat[pengujian_id] = label
+
+            pengujian_terpilih_id = st.selectbox(
+                "Pilih Timbangan / Sertifikat",
+                options=list(opsi_sertifikat.keys()),
+                format_func=lambda x: label_sertifikat[x],
+                index=None,
+                placeholder=(
+                    "Pilih Timbangan atau Sertifikat..."
+                ),
+                key="tb_riwayat_alat",
             )
-    
-            if not alat_terpilih_label:
+
+            if not pengujian_terpilih_id:
                 st.info(
-                    "Silakan pilih Timbangan "
-                    "untuk melihat riwayat "
-                    "pengujiannya."
+                    "Silakan pilih Timbangan atau sertifikat "
+                    "untuk melihat riwayat pengujiannya."
                 )
                 st.stop()
-    
-            alat = alat_map[
-                alat_terpilih_label
+
+            pilihan_terpilih = opsi_sertifikat[
+                pengujian_terpilih_id
             ]
-    
+
+            alat = pilihan_terpilih["alat"]
+            pengujian_awal = pilihan_terpilih["pengujian"]
+            pengujian_lengkap = (
+                supabase
+                .table("pengujian")
+                .select("*")
+                .eq("id", pengujian_awal.get("id"))
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+
+            if pengujian_lengkap:
+                pengujian_awal = pengujian_lengkap[0]
+
+            
             # =====================================================
             # 6. RINGKASAN ALAT
             # =====================================================
@@ -10642,38 +10592,48 @@ def run():
             # =====================================================
             # 7. AMBIL RIWAYAT PENGUJIAN
             # =====================================================
-            riwayat = ambil_semua_baris(
-                supabase,
-                "pengujian",
-                "*",
-                filter_eq={"uttp_id": alat["id"]},
-            )
-            riwayat.sort(
-                key=lambda row: (
-                    str(row.get("tanggal_pengujian") or ""),
-                    int(row.get("id") or 0),
-                ),
-                reverse=True,
+            # Ambil semua sertifikat untuk alat yang dipilih
+            riwayat = (
+                supabase
+                .table("pengujian")
+                .select("*")
+                .eq("uttp_id", alat["id"])
+                .order("nomor_order")
+                .order("nomor_sertifikat")
+                .execute()
+                .data
+                or []
             )
 
-            st.markdown("---")
-            st.subheader(
-                "Riwayat Tera / Tera Ulang"
+            riwayat.sort(
+                key=lambda row: (
+                    str(row.get("nomor_order") or ""),
+                    str(row.get("nomor_sertifikat") or ""),
+                    int(row.get("id") or 0),
+                )
             )
-    
+
             if not riwayat:
                 st.info(
                     "Belum ada riwayat "
                     "pengujian untuk Timbangan ini."
                 )
                 st.stop()
-    
+            
             # =====================================================
             # 8. TABEL RIWAYAT
             # =====================================================
+            uttp_by_id = {
+                item["id"]: item
+                for item in daftar_uttp
+            }
+
+            riwayat_terpilih = pengujian_awal
+
             data_tabel = []
-    
-            for r in riwayat:
+
+            for r in [riwayat_terpilih]:
+
                 data_tabel.append({
                     "Tanggal": (
                         r.get(
@@ -10710,6 +10670,16 @@ def run():
                             "berlaku_sampai"
                         )
                     ),
+                    "No. Seri": (
+                        uttp_by_id
+                        .get(r.get("uttp_id"), {})
+                        .get("nomor_seri")
+                    ),
+                    "Tipe": (
+                        uttp_by_id
+                        .get(r.get("uttp_id"), {})
+                        .get("tipe")
+                    ),
                 })
     
             st.dataframe(
@@ -10719,105 +10689,6 @@ def run():
                 use_container_width=True,
                 hide_index=True,
             )
-    
-            # =====================================================
-            # 9. PILIH RIWAYAT
-            # =====================================================
-            pilihan_riwayat = {}
-    
-            for r in riwayat:
-    
-                label = (
-                    f"{r.get('tanggal_pengujian', '-')} | "
-                    f"{r.get('jenis_pengujian', '-')} | "
-                    f"{r.get('nomor_sertifikat', '-')} | "
-                    f"{r.get('penera_1', '-')}"
-                )
-    
-                pilihan_riwayat[
-                    label
-                ] = r
-    
-            st.markdown(
-                "#### Pilih Data Pengujian"
-            )
-    
-            riwayat_label = (
-                st.selectbox(
-                    "Pilih riwayat yang akan digunakan",
-                    options=list(
-                        pilihan_riwayat.keys()
-                    ),
-                    key=(
-                        f"tb_pilih_riwayat_"
-                        f"{alat['id']}"
-                    )
-                )
-            )
-    
-            riwayat_terpilih = (
-                pilihan_riwayat[
-                    riwayat_label
-                ]
-            )
-            # =====================================================
-            # NOMOR ALAT DARI DATA PENGUJIAN
-            # =====================================================
-            detail_riwayat = (
-                riwayat_terpilih.get(
-                    "data_pengujian"
-                )
-                or {}
-            )
-            
-            no_alat_riwayat = str(
-                detail_riwayat.get(
-                    "no_alat",
-                    ""
-                )
-                or ""
-            ).strip()
-            with st.container(
-                border=True
-            ):
-                st.write(
-                    "**Tanggal:**",
-                    riwayat_terpilih.get(
-                        "tanggal_pengujian"
-                    ) or "-"
-                )
-    
-                st.write(
-                    "**Jenis:**",
-                    riwayat_terpilih.get(
-                        "jenis_pengujian"
-                    ) or "-"
-                )
-                st.write(
-                    "**No. Seri:**",
-                    alat.get(
-                        "nomor_seri"
-                    ) or "-"
-                )
-                
-                if no_alat_riwayat:
-                    st.write(
-                        "**No. Alat:**",
-                        no_alat_riwayat
-                    )
-                st.write(
-                    "**Nomor Sertifikat:**",
-                    riwayat_terpilih.get(
-                        "nomor_sertifikat"
-                    ) or "-"
-                )
-    
-                st.write(
-                    "**Penera:**",
-                    riwayat_terpilih.get(
-                        "penera_1"
-                    ) or "-"
-                )
     
             # =====================================================
             # 10. AKSI RIWAYAT
