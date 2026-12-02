@@ -94,6 +94,7 @@ def format_tanggal_indonesia(value):
 
     return value
 
+
 def wrap_text_by_width(
     c,
     text,
@@ -101,39 +102,65 @@ def wrap_text_by_width(
     font_size,
     max_width
 ):
-    text = str(text or "")
+    # Rapikan spasi
+    text = " ".join(str(text or "").split())
 
-    # Kalau masih muat satu baris,
-    # jangan pernah dipotong.
-    if c.stringWidth(
-        text,
-        font_name,
-        font_size
-    ) <= max_width:
+    if not text:
+        return []
+
+    if max_width <= 0:
+        raise ValueError(
+            "Lebar kolom sertifikat tidak valid."
+        )
+
+    def muat(teks):
+        return c.stringWidth(
+            teks,
+            font_name,
+            font_size
+        ) <= max_width
+
+    # Jika muat satu baris, jangan dipotong
+    if muat(text):
         return [text]
 
     lines = []
     current = ""
 
-    for char in text:
-        test = current + char
+    # PRIORITAS: pecah berdasarkan kata
+    for kata in text.split():
 
-        if c.stringWidth(
-            test,
-            font_name,
-            font_size
-        ) <= max_width:
-            current = test
-        else:
-            if current:
+        calon = f"{current} {kata}".strip()
+
+        if muat(calon):
+            current = calon
+            continue
+
+        if current:
+            lines.append(current)
+            current = ""
+
+        # Kata masih muat jika berdiri sendiri
+        if muat(kata):
+            current = kata
+            continue
+
+        # Hanya kata yang lebih panjang dari
+        # lebar kolom yang dipotong per karakter
+        for huruf in kata:
+            calon = current + huruf
+
+            if current and not muat(calon):
                 lines.append(current)
-
-            current = char
+                current = huruf
+            else:
+                current = calon
 
     if current:
         lines.append(current)
 
     return lines
+
 
 def pecah_alamat_sertifikat(
     c,
