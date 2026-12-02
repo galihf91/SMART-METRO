@@ -4322,12 +4322,12 @@ def run():
                     or ""
                 ).strip()
             
+                # =================================================
+                # NOMOR ORDER SAAT EDIT
+                # Prioritaskan hasil perubahan pengguna
+                # =================================================
                 nomor_order_simpan = str(
                     st.session_state.get(
-                        "tj_nomor_order_edit_lama",
-                        ""
-                    )
-                    or st.session_state.get(
                         "nomor_order_tj",
                         ""
                     )
@@ -4335,8 +4335,13 @@ def run():
                         "nomor_order",
                         ""
                     )
+                    or st.session_state.get(
+                        "tj_nomor_order_edit_lama",
+                        ""
+                    )
                     or ""
                 ).strip()
+
             
             else:
                 nomor_sertifikat_simpan = str(
