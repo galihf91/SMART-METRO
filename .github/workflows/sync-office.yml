@@ -1,0 +1,46 @@
+name: Sync SMART METRO to office
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout personal repository
+        uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Checkout office repository
+        uses: actions/checkout@v4
+        with:
+          repository: metrologikabtangerang/smart-metro-production
+          token: ${{ secrets.OFFICE_REPO_TOKEN }}
+          ref: main
+          path: office
+
+      - name: Copy files and push changes
+        run: |
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='.github/workflows/sync-office.yml' \
+            source/ office/
+
+          git -C office config user.name "github-actions[bot]"
+          git -C office config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C office add --all
+
+          if git -C office diff --cached --quiet; then
+            echo "No changes to sync"
+          else
+            git -C office commit -m "Sync from personal SMART METRO"
+            git -C office push origin main
+          fi
