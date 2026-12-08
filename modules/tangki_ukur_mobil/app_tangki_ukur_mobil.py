@@ -255,6 +255,7 @@ def get_or_create_master_tum(
     supabase,
     perusahaan_id,
     data,
+    sedang_edit=False,
 ):
     """
     1 Tangki Ukur Mobil = 1 master UTTP.
@@ -427,35 +428,44 @@ def get_or_create_master_tum(
             uttp_id_lama = None
 
     if uttp_id_lama is not None:
-
         response_update = (
             supabase
             .table("uttp")
-            .update(
-                payload_uttp
-            )
-            .eq(
-                "id",
-                uttp_id_lama
-            )
-            .eq(
-                "perusahaan_id",
-                perusahaan_id
-            )
+            .update(payload_uttp)
+            .eq("id", uttp_id_lama)
+            .eq("perusahaan_id", perusahaan_id)
+            .eq("jenis_uttp", jenis_uttp)
             .execute()
         )
 
-        if not response_update.data:
+        if response_update.data:
+            return uttp_id_lama, False
+
+        if not sedang_edit:
             raise RuntimeError(
                 "Master Tangki Ukur Mobil lama "
-                "tidak ditemukan atau tidak sesuai "
-                "dengan perusahaan."
+                "tidak ditemukan atau tidak sesuai dengan perusahaan."
             )
 
-        return (
-            uttp_id_lama,
-            False
+        master_lama = (
+            supabase
+            .table("uttp")
+            .select("perusahaan_id")
+            .eq("id", uttp_id_lama)
+            .eq("jenis_uttp", jenis_uttp)
+            .limit(1)
+            .execute()
         )
+
+        if not master_lama.data:
+            raise RuntimeError(
+                "Master Tangki Ukur Mobil lama tidak ditemukan."
+            )
+
+        if master_lama.data[0]["perusahaan_id"] == perusahaan_id:
+            raise RuntimeError(
+                "Master Tangki Ukur Mobil lama gagal diperbarui."
+            )
 
     # =====================================================
     # CARI MASTER BERDASARKAN IDENTITAS
@@ -830,6 +840,7 @@ def simpan_pengujian_tum_ke_supabase(
                 supabase=supabase,
                 perusahaan_id=perusahaan_id,
                 data=data,
+                sedang_edit=sedang_edit,
             )
         )
 
@@ -1326,6 +1337,8 @@ def simpan_pengujian_tum_ke_supabase(
         if (
             uttp_dibuat_baru
             and uttp_id is not None
+            # Header edit mungkin sudah menunjuk ke master baru.
+            and (not sedang_edit or pengujian_id is None)
         ):
             try:
                 (
@@ -1381,7 +1394,7 @@ def pastikan_tum_tersimpan_db(
                 data
             )
         )
-
+        data["_uttp_id"] = hasil_simpan["uttp_id"]
         pengujian_rows = (
             hasil_simpan.get(
                 "pengujian",
