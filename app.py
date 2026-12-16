@@ -295,7 +295,7 @@ def render_home_css():
                 border: 1px solid #e5e7eb;
                 border-radius: 20px;
                 padding: 25px;
-                min-height: 315px;
+                min-height: 420px;
                 box-shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
                 transition: transform 0.2s ease, box-shadow 0.2s ease;
             }
@@ -423,7 +423,7 @@ def home():
         unsafe_allow_html=True
     )
 
-    col1, col2 = st.columns(2, gap="large")
+    col1, col2, col3 = st.columns(3, gap="large")
 
     # =====================================================
     # MENU PENGUJIAN UTTP
@@ -499,7 +499,39 @@ def home():
             key="btn_home_dashboard_tera_ulang"
         ):
             pindah_halaman("dashboard_tera_ulang")
+    
+    # =====================================================
+    # MENU MONITORING PELAYANAN
+    # =====================================================
+    with col3:
+        st.markdown(
+            """
+            <div class="menu-card">
+                <div class="menu-icon">📋</div>
+                <h2>Monitoring Pelayanan</h2>
+                <p>
+                    Pemantauan tahapan pelayanan peneraan
+                    dan proses penyelesaian SKHP.
+                </p>
+                <ul class="menu-list">
+                    <li>Status Pelayanan Aktif</li>
+                    <li>Status Akhir Pelayanan</li>
+                    <li>Riwayat Pelayanan</li>
+                    <li>Tracking SKHP</li>
+                    <li>Rekap Aktivitas Kerja</li>
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
+        if st.button(
+            "Masuk ke Monitoring Pelayanan",
+            use_container_width=True,
+            type="primary",
+            key="btn_home_monitoring_pelayanan"
+        ):
+            pindah_halaman("monitoring_pelayanan")
     # =====================================================
     # ASISTEN AI
     # =====================================================
@@ -649,7 +681,11 @@ def main():
             "pages.dashboard_tera_ulang",
             "run"
         )
-    
+    elif halaman_aktif == "monitoring_pelayanan":
+        jalankan_modul(
+            "app_monitoring_pelayanan",
+            "run"
+        )
     elif halaman_aktif == "ai":
         halaman_ai()
 
