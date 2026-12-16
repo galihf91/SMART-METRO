@@ -1016,9 +1016,13 @@ def rakit_data_cerapan_uttp(data, rincian):
         # ---------- spesifikasi alat ----------
         "nama_alat": rincian.get("nama_alat", "Timbangan Elektronik"),
         "merek": rincian.get("merek", ""),
-        "model": rincian.get("model_tipe", ""),
+        "model": rincian.get("model_tipe", ""), 
         "no_seri": rincian.get("nomor_seri", ""),
-        "no_alat": "",
+        "no_alat": (
+            str(rincian.get("nomor_alat") or "").strip()
+            if data.get("tampilkan_nomor_alat", False)
+            else ""
+        ),
         "kapasitas_max": (
             angka_numeric_uttp(rincian.get("kapasitas")) or 0.0
         ),
@@ -1053,6 +1057,12 @@ def rakit_data_cerapan_uttp(data, rincian):
     }
 
     hasil.update(dict(rincian.get("data_cerapan") or {}))
+    
+    hasil["no_alat"] = (
+        str(rincian.get("nomor_alat") or "").strip()
+        if data.get("tampilkan_nomor_alat", False)
+        else ""
+    )
 
     # ---- format penunjukan mengikuti desimal daya baca ----
     desimal_daya_baca = _desimal_dari_angka_uttp(daya_baca)
@@ -2185,7 +2195,9 @@ def simpan_pengujian_uttp_umum_ke_supabase(
     # =====================================================
     data_pengujian_header = {
         "schema_uttp_umum": 1,
-
+        "tampilkan_nomor_alat": bool(
+            data.get("tampilkan_nomor_alat", False)
+        ),
         "jenis_layanan": str(
             data.get(
                 "jenis_layanan",
@@ -2329,6 +2341,9 @@ def simpan_pengujian_uttp_umum_ke_supabase(
                 "hasil": "SAH",
 
                 "data_detail": {
+                    "nomor_alat": str(
+                        rincian.get("nomor_alat") or ""
+                    ).strip(),
                     "nama_pemilik": str(
                         rincian.get("nama_pemilik", "") or ""
                     ).strip(),
@@ -3072,7 +3087,12 @@ def ambil_riwayat_uttp_umum():
 
             daftar_rincian_uttp.append({
                 "_uttp_id": uttp_id,
-
+                "nomor_alat": str(
+                    data_detail_riwayat.get(
+                        "nomor_alat",
+                        ""
+                    ) or ""
+                ).strip(),
                 "no": nomor,
 
                 "nama_alat": str(
@@ -4577,7 +4597,12 @@ def gunakan_data_lama_untuk_edit_uttp(
         "_edit_pengujian_id": (
             pengujian_id
         ),
-
+        "tampilkan_nomor_alat": bool(
+            detail.get(
+                "tampilkan_nomor_alat",
+                False
+            )
+        ),
         "pemilik": (
             detail.get(
                 "pemilik",
@@ -4892,7 +4917,12 @@ def gunakan_riwayat_untuk_pengujian_baru_uttp(
                 ""
             )
         ),
-
+        "tampilkan_nomor_alat": bool(
+            detail.get(
+                "tampilkan_nomor_alat",
+                False
+            )
+        ),
         "alamat": (
             detail.get(
                 "alamat",
@@ -5830,6 +5860,32 @@ def run():
         if not isinstance(rincian_tersimpan, list):
             rincian_tersimpan = []
 
+        
+        tampilkan_nomor_alat = st.checkbox(
+            "Tambahkan Nomor Alat / Nomor Pabrik",
+            value=bool(
+                st.session_state.uttp_saved_data.get(
+                    "tampilkan_nomor_alat",
+                    any(
+                        item.get("nomor_alat")
+                        for item in rincian_tersimpan
+                        if isinstance(item, dict)
+                    )
+                )
+            ),
+            key="uttp_tampilkan_nomor_alat",
+            help=(
+                "Aktifkan untuk menambahkan kolom "
+                "Nomor Alat pada lampiran sertifikat."
+            ),
+        )
+
+        if tampilkan_nomor_alat:
+            st.info(
+                "Kolom Nomor Alat akan ditampilkan "
+                "pada lampiran sertifikat."
+            )
+
         daftar_rincian_uttp = []
         jumlah_rincian = int(
             st.session_state.uttp_jumlah_rincian_alat
@@ -5943,6 +5999,23 @@ def run():
                         placeholder="Contoh: SN123456",
                         key=f"uttp_rincian_nomor_seri_{index}",
                     )
+                    
+                    nomor_alat_rincian = ""
+
+                    if tampilkan_nomor_alat:
+                        nomor_alat_rincian = st.text_input(
+                            "Nomor Alat / Nomor Pabrik",
+                            value=str(
+                                data_lama.get(
+                                    "nomor_alat",
+                                    ""
+                                ) or ""
+                            ),
+                            placeholder="Contoh: TS-001",
+                            key=(
+                                f"uttp_rincian_nomor_alat_{index}"
+                            ),
+                        )
 
                 with col_r2:
                     # ==============================
@@ -6271,6 +6344,7 @@ def run():
                     "merek": merek_rincian,
                     "model_tipe": model_tipe_rincian,
                     "nomor_seri": nomor_seri_rincian,
+                    "nomor_alat": nomor_alat_rincian,
                     "kapasitas": kapasitas_rincian,
                     "daya_baca": daya_baca_rincian,
                     "tanpa_daya_baca": tanpa_daya_baca,
@@ -6386,7 +6460,9 @@ def run():
                 st.session_state[
                     f"uttp_rincian_daya_baca_{index_baru}"
                 ] = daya_baca_copy
-
+                st.session_state[
+                    f"uttp_rincian_nomor_alat_{index_baru}"
+                ] = ""
                 # Tambah jumlah kartu
                 st.session_state.uttp_jumlah_rincian_alat += 1
 
@@ -6411,6 +6487,7 @@ def run():
                     f"uttp_rincian_merek_{index_terakhir}",
                     f"uttp_rincian_model_tipe_{index_terakhir}",
                     f"uttp_rincian_nomor_seri_{index_terakhir}",
+                    f"uttp_rincian_nomor_alat_{index_terakhir}",
                     f"uttp_rincian_kapasitas_{index_terakhir}",
                     f"uttp_rincian_satuan_{index_terakhir}",
                     f"uttp_rincian_daya_baca_{index_terakhir}",
@@ -6711,7 +6788,7 @@ def run():
                 "alat_standar": (
                     alat_standar
                 ),
-
+                "tampilkan_nomor_alat": tampilkan_nomor_alat,
                 # Alat fisik untuk Form Peminjaman
                 "daftar_alat_standar_peminjaman": (
                     daftar_alat_standar_peminjaman
@@ -7454,6 +7531,17 @@ def run():
                 f" - {rincian_cerapan.get('merek', '')}"
                 f" - {rincian_cerapan.get('nomor_seri', '')}"
             )
+            
+            if data.get("tampilkan_nomor_alat", False):
+                nomor_alat_label = str(
+                    rincian_cerapan.get("nomor_alat") or ""
+                ).strip()
+
+                if nomor_alat_label:
+                    label_cerapan += (
+                        f" | No. Alat: {nomor_alat_label}"
+                    )
+
             opsi_cerapan.append((nomor_rincian, label_cerapan))
 
         if not opsi_cerapan:
