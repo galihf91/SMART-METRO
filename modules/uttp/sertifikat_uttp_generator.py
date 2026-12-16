@@ -281,6 +281,73 @@ def _lebar_kolom_lampiran_lpg():
     ]
 
 
+def _pakai_nomor_alat(data):
+    return bool(
+        data.get(
+            "tampilkan_nomor_alat",
+            any(
+                item.get("nomor_alat")
+                for item in data.get(
+                    "daftar_rincian_uttp", []
+                ) or []
+                if isinstance(item, dict)
+            )
+        )
+    )
+
+
+def _indeks_nomor_alat(
+    pakai_kolom_nama_alat,
+    is_lpg=False,
+):
+    if is_lpg:
+        return 4
+
+    return 5 if pakai_kolom_nama_alat else 4
+
+
+def _lebar_dengan_nomor_alat(
+    data,
+    col_widths,
+    pakai_kolom_nama_alat,
+    is_lpg=False,
+):
+    col_widths = list(col_widths)
+
+    if not _pakai_nomor_alat(data):
+        return col_widths
+
+    lebar_nomor_alat = 2.1 * cm
+
+    # Pertahankan lebar total tabel
+    lebar_lain = sum(col_widths[1:])
+
+    faktor = (
+        lebar_lain - lebar_nomor_alat
+    ) / lebar_lain
+
+    col_widths = [
+        col_widths[0]
+    ] + [
+        w * faktor
+        for w in col_widths[1:]
+    ]
+
+    indeks = _indeks_nomor_alat(
+        pakai_kolom_nama_alat,
+        is_lpg,
+    )
+
+    col_widths.insert(
+        indeks,
+        lebar_nomor_alat
+    )
+
+    # Perbesar kolom nomor urut
+    col_widths[0] = 1.2 * cm
+
+    return col_widths
+
 def _kolom_lampiran(data):
     """(col_widths, pakai_kolom_nama_alat, nama_alat)"""
     daftar_alat = data.get("daftar_alat_uttp", [])
@@ -299,7 +366,13 @@ def _kolom_lampiran(data):
         nama_alat_uttp = "UTTP"
 
     if _is_lampiran_lpg(data):
-        return _lebar_kolom_lampiran_lpg(), False, nama_alat_uttp
+        col_widths = _lebar_dengan_nomor_alat(
+            data,
+            _lebar_kolom_lampiran_lpg(),
+            False,
+            is_lpg=True,
+        )
+        return col_widths, False, nama_alat_uttp
 
     pakai_kolom_nama_alat = nama_alat_uttp.strip().lower() == "timbangan"
 
@@ -313,6 +386,12 @@ def _kolom_lampiran(data):
             0.8 * cm, 2.4 * cm, 3.0 * cm, 2.8 * cm,
             2.8 * cm, 2.8 * cm, 1.5 * cm,
         ]
+
+    col_widths = _lebar_dengan_nomor_alat(
+        data,
+        col_widths,
+        pakai_kolom_nama_alat,
+    )
 
     return col_widths, pakai_kolom_nama_alat, nama_alat_uttp
 
@@ -445,6 +524,81 @@ def _baris_data_lampiran(
 
 
 
+def _header_lampiran_dinamis(
+    data,
+    pakai_kolom_nama_alat,
+    is_lpg=False,
+):
+    header = _header_tabel_lampiran(
+        pakai_kolom_nama_alat,
+        is_lpg,
+    )
+
+    if _pakai_nomor_alat(data):
+        indeks = _indeks_nomor_alat(
+            pakai_kolom_nama_alat,
+            is_lpg,
+        )
+
+        header.insert(indeks, "Nomor Alat")
+
+        style_header = ParagraphStyle(
+            "HeaderDinamis",
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            leading=11,
+            alignment=1,
+        )
+
+        header = [
+            Paragraph(str(judul), style_header)
+            for judul in header
+        ]
+
+    return header
+
+
+def _baris_lampiran_dinamis(
+    data,
+    item,
+    nomor,
+    pakai_kolom_nama_alat,
+    cell_style,
+    is_lpg=False,
+):
+    from xml.sax.saxutils import escape
+
+    baris = _baris_data_lampiran(
+        item,
+        nomor,
+        pakai_kolom_nama_alat,
+        cell_style,
+        is_lpg=is_lpg,
+    )
+
+    if baris is None:
+        return None
+
+    if _pakai_nomor_alat(data):
+        indeks = _indeks_nomor_alat(
+            pakai_kolom_nama_alat,
+            is_lpg,
+        )
+
+        nomor_alat = str(
+            item.get("nomor_alat") or "-"
+        ).strip()
+
+        baris.insert(
+            indeks,
+            Paragraph(
+                escape(nomor_alat),
+                cell_style
+            )
+        )
+
+    return baris
+
 def _tinggi_baris_lampiran(baris, col_widths, is_lpg=False):
     tabel = Table([baris], colWidths=col_widths)
     tabel.setStyle(_style_tabel_lampiran(is_lpg))
@@ -461,9 +615,13 @@ def _bagi_daftar_lampiran(data, col_widths, pakai_kolom_nama_alat, height):
 
     cell_style = _cell_style_lampiran()
     is_lpg = _is_lampiran_lpg(data)
-
+   
     tinggi_header = _tinggi_baris_lampiran(
-        _header_tabel_lampiran(pakai_kolom_nama_alat, is_lpg),
+        _header_lampiran_dinamis(
+            data,
+            pakai_kolom_nama_alat,
+            is_lpg,
+        ),
         col_widths,
         is_lpg=is_lpg,
     )
@@ -485,14 +643,18 @@ def _bagi_daftar_lampiran(data, col_widths, pakai_kolom_nama_alat, height):
     tinggi_skrg = 0.0
     tinggi_maks = tinggi_hal1
     nomor = 0
-
+  
     for item in daftar_rincian:
         nomor += 1
 
-        baris = _baris_data_lampiran(
-            item, nomor, pakai_kolom_nama_alat, cell_style, is_lpg=is_lpg
+        baris = _baris_lampiran_dinamis(
+            data,
+            item,
+            nomor,
+            pakai_kolom_nama_alat,
+            cell_style,
+            is_lpg=is_lpg,
         )
-
 
         if baris is None:
             continue
@@ -1481,8 +1643,17 @@ def draw_halaman_2(
             1.5 * cm,   # Kelas
         ]
 
+    
+    col_widths, tampilkan_kolom_nama_alat, _ = (
+        _kolom_lampiran(data)
+    )
+
+    # Geser tabel ke kiri jika kolom nomor alat aktif
+    if _pakai_nomor_alat(data):
+        table_margin_left = 2.1 * cm
 
     table_total_width = sum(col_widths)
+
     # Bagi daftar jadi halaman-halaman yang PASTI muat
     if kelompok_halaman is None:
         kelompok_halaman = _bagi_daftar_lampiran(
@@ -1781,7 +1952,8 @@ def draw_halaman_2(
         # DATA TABEL
         # =================================================
         table_data = [
-            _header_tabel_lampiran(
+            _header_lampiran_dinamis(
+                data,
                 tampilkan_kolom_nama_alat,
                 is_lpg,
             )
@@ -1796,7 +1968,8 @@ def draw_halaman_2(
             kelompok_data,
             start=nomor_awal + 1
         ):
-            baris = _baris_data_lampiran(
+            baris = _baris_lampiran_dinamis(
+                data,
                 item,
                 nomor,
                 tampilkan_kolom_nama_alat,
