@@ -8469,7 +8469,8 @@ def run():
                 supabase,
                 "pengujian",
                 "id, spbu_id, jenis_pengujian",
-                filter_eq={"jenis_pengujian": "Tera Ulang"},
+                filter_kolom="jenis_pengujian",
+                filter_nilai=["Tera", "Tera Ulang"],
             )
 
             # Ambil ID SPBU unik
@@ -8482,7 +8483,7 @@ def run():
             if not id_spbu_tera_ulang:
                 st.info(
                     "Belum ada SPBU yang memiliki riwayat "
-                    "Tera Ulang."
+                    "Tera atau Tera Ulang."
                 )
                 st.stop()
             
