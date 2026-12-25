@@ -4308,10 +4308,6 @@ def run():
                 # =====================================================
                 nomor_sertifikat_simpan = str(
                     st.session_state.get(
-                        "tj_nomor_sertifikat_edit_lama",
-                        ""
-                    )
-                    or st.session_state.get(
                         "nomor_sertifikat_tj",
                         ""
                     )
@@ -4319,9 +4315,13 @@ def run():
                         "nomor_sertifikat",
                         ""
                     )
+                    or st.session_state.get(
+                        "tj_nomor_sertifikat_edit_lama",
+                        ""
+                    )
                     or ""
                 ).strip()
-            
+           
                 # =================================================
                 # NOMOR ORDER SAAT EDIT
                 # Prioritaskan hasil perubahan pengguna
