@@ -812,8 +812,9 @@ def simpan_pengujian_timbangan_ke_supabase(data):
             "Perusahaan"
         ),
         uttp_id=(
-            data.get("uttp_id")
-            or st.session_state.get("tb_uttp_id_aktif")
+            st.session_state.get("tb_uttp_id_lama")
+            if sedang_edit
+            else st.session_state.get("tb_uttp_id_aktif")
         ),
     )
 
@@ -9593,8 +9594,19 @@ def run():
                 st.session_state["tb_pengujian_id_aktif"] = (
                     st.session_state.get("tb_edit_pengujian_id")
                 )
+
+                st.session_state["tb_uttp_id_aktif"] = (
+                    st.session_state.get("tb_uttp_id_lama")
+                )
+
             else:
-                st.session_state.pop("tb_pengujian_id_aktif", None)
+                st.session_state.pop(
+                    "tb_pengujian_id_aktif", None
+                )
+
+                st.session_state.pop(
+                    "tb_uttp_id_aktif", None
+                )
 
             # =====================================================
             # DATA SUDAH MENJADI SNAPSHOT RESMI
