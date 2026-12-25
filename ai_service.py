@@ -564,9 +564,15 @@ TOOLS = [
         "function": {
             "name": "cari_pengujian",
             "description": (
-                "Mencari detail pengujian berdasarkan nomor order, nomor "
-                "sertifikat, tahun, nama perusahaan, atau nama penera. "
-                "Gunakan batas=1 untuk pertanyaan tentang pengujian terakhir "
+                "Mencari detail pengujian berdasarkan nomor order, "
+                "nomor SKHP, nomor sertifikat, tahun, nama perusahaan, "
+                "atau nama penera. "
+                "Mengembalikan identitas UTTP yang terkait dengan "
+                "pengujian, meliputi jenis alat, merek, tipe, nomor seri, "
+                "kapasitas dan lokasi. "
+                "Gunakan juga untuk pertanyaan lanjutan mengenai "
+                "identitas alat dari SKHP yang sebelumnya dibahas. "
+                "Gunakan batas=1 untuk pengujian terakhir "
                 "yang dilakukan penera tertentu."
             ),
             "parameters": {
@@ -1769,7 +1775,7 @@ def tool_cari_pengujian(argumen, supabase):
         "id, nomor_order, nomor_sertifikat, "
         "tanggal_pengujian, tanggal_sertifikat, "
         "jenis_pengujian, hasil, perusahaan_id, "
-        "penera_1, penera_2"
+        "penera_1, penera_2, uttp_id, berlaku_sampai"
     )
 
     if nomor:
@@ -1846,7 +1852,106 @@ def tool_cari_pengujian(argumen, supabase):
             baris.get("perusahaan_id"),
             "",
         )
+    
+    # =====================================================
+    # AMBIL IDENTITAS ALAT TERKAIT PENGUJIAN
+    # =====================================================
+    peta_relasi = {
+        row["id"]: set()
+        for row in baris_hasil
+    }
 
+    # Struktur langsung: pengujian.uttp_id
+    for row in baris_hasil:
+        if row.get("uttp_id") is not None:
+            peta_relasi[row["id"]].add(row["uttp_id"])
+
+    # Struktur relasi: pengujian_uttp
+    awal = 0
+
+    while True:
+        batch = (
+            supabase.table("pengujian_uttp")
+            .select("pengujian_id, uttp_id")
+            .in_("pengujian_id", list(peta_relasi))
+            .order("pengujian_id")
+            .order("uttp_id")
+            .range(awal, awal + 499)
+            .execute()
+        ).data or []
+
+        for row in batch:
+            if row.get("uttp_id") is not None:
+                peta_relasi[row["pengujian_id"]].add(
+                    row["uttp_id"]
+                )
+
+        if len(batch) < 500:
+            break
+
+        awal += 500
+
+    # Batasi rincian agar respons AI tidak terlalu berat
+    batas_alat = 20
+
+    pilihan_id = {
+        pid: sorted(ids)[:batas_alat]
+        for pid, ids in peta_relasi.items()
+    }
+
+    semua_id = sorted({
+        uid
+        for ids in pilihan_id.values()
+        for uid in ids
+    })
+
+    # =====================================================
+    # AMBIL MASTER UTTP
+    # =====================================================
+    peta_uttp = {}
+
+    for awal in range(0, len(semua_id), 100):
+        response_uttp = (
+            supabase.table("uttp")
+            .select(
+                "id, jenis_uttp, merk, tipe, "
+                "nomor_seri, kapasitas, lokasi"
+            )
+            .in_("id", semua_id[awal:awal + 100])
+            .execute()
+        )
+
+        for alat in response_uttp.data or []:
+            peta_uttp[alat["id"]] = {
+                k: v for k, v in alat.items()
+                if k != "id"
+            }
+
+    # =====================================================
+    # GABUNGKAN IDENTITAS ALAT DENGAN DATA PENGUJIAN
+    # =====================================================
+    for row in baris_hasil:
+        pid = row["id"]
+        ids = pilihan_id[pid]
+
+        row["jumlah_uttp_terhubung"] = len(
+            peta_relasi[pid]
+        )
+
+        row["identitas_uttp"] = [
+            peta_uttp[uid]
+            for uid in ids
+            if uid in peta_uttp
+        ]
+
+        row["identitas_uttp_dibatasi"] = (
+            len(peta_relasi[pid]) > batas_alat
+        )
+
+        row["identitas_uttp_tidak_ditemukan"] = sum(
+            uid not in peta_uttp for uid in ids
+        )
+    
     return {"jumlah_ditemukan": len(baris_hasil), "hasil": baris_hasil}
 
 def ambil_data_pasar_tahunan(
@@ -10096,8 +10201,27 @@ def buat_prompt_sistem(konteks):
         "1. Pertanyaan JUMLAH, REKAP, atau STATISTIK: WAJIB memanggil "
         "tool. Untuk jumlah SPBU gunakan hitung_spbu, BUKAN hitung_aset. "
         "Jangan menghitung atau menebak sendiri.\n"
-        "2. Pertanyaan NOMOR ORDER / NOMOR SERTIFIKAT: WAJIB memanggil "
-        "tool cari_pengujian.\n"
+        "2. Pertanyaan NOMOR ORDER / NOMOR SKHP / NOMOR SERTIFIKAT: "
+        "WAJIB memanggil tool cari_pengujian.\n"
+
+        "2a. Jika pengguna hanya memasukkan nomor SKHP atau "
+        "meminta detail SKHP, tampilkan informasi pengujian "
+        "beserta identitas UTTP yang tersedia.\n"
+
+        "2b. Identitas UTTP meliputi jenis alat, merek, tipe, "
+        "nomor seri, kapasitas dan lokasi. "
+        "Gunakan data identitas_uttp dari hasil tool.\n"
+
+        "2c. Jika pengguna bertanya lanjutan seperti "
+        "'apa mereknya', 'berapa kapasitasnya', atau "
+        "'apa identitas timbangan tersebut', gunakan nomor SKHP "
+        "yang dirujuk dalam percakapan sebelumnya untuk memanggil "
+        "kembali tool cari_pengujian. "
+        "Jika rujukannya tidak jelas, tanyakan nomor SKHP.\n"
+
+        "2d. Jangan mengarang identitas alat. "
+        "Jika identitas_uttp_dibatasi bernilai true, jelaskan "
+        "bahwa daftar alat yang ditampilkan belum lengkap.\n"
         "3. Pertanyaan prosedur/aturan/dokumen: jawab dari KONTEKS DATA "
         "dan sebutkan nomor sumbernya, mis. [1].\n"
         "4. JANGAN pernah menyebut angka yang hanya Anda temukan di "
@@ -11163,8 +11287,8 @@ def tanya_deepseek_stream(pertanyaan, riwayat=None):
             ] = log_tool
 
             yield (
-                "⚠️ Executive Summary belum dapat dibuat.\n\n"
-                f"{error_detail}"
+                "⚠️ Executive Summary belum dapat dibuat. "
+                "Silakan coba beberapa saat lagi."
             )
 
             return
@@ -11388,8 +11512,8 @@ def tanya_deepseek_stream(pertanyaan, riwayat=None):
         ] = error_detail
 
         yield (
-            "\n\n⚠️ ERROR AI:\n\n"
-            f"{error_detail}"
+            "\n\n⚠️ Layanan AI mengalami gangguan. "
+            "Silakan coba kembali beberapa saat lagi."
         )
 
     finally:
@@ -13203,17 +13327,38 @@ def render_chat(tampilkan_di_sidebar=True):
             expanded=False,
         )
 
-        jawaban = st.write_stream(
-            tanya_deepseek_stream(
-                pertanyaan,
-                st.session_state.ai_riwayat[:-1],
-            )
-        )
+        st.session_state.pop("ai_error_detail", None)
 
-        status.update(
-            label="Selesai",
-            state="complete",
-        )
+        try:
+            jawaban = st.write_stream(
+                tanya_deepseek_stream(
+                    pertanyaan,
+                    st.session_state.ai_riwayat[:-1],
+                )
+            )
+
+        except Exception as exc:
+            st.session_state["ai_error_detail"] = (
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            jawaban = (
+                "⚠️ Maaf, layanan AI mengalami gangguan. "
+                "Silakan coba kembali beberapa saat lagi."
+            )
+
+            st.markdown(jawaban)
+
+        if st.session_state.get("ai_error_detail"):
+            status.update(
+                label="Jawaban belum berhasil diproses",
+                state="error",
+            )
+        else:
+            status.update(
+                label="Selesai",
+                state="complete",
+            )
         
         if ai_debug_aktif():
 
