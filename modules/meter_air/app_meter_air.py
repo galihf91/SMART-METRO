@@ -1538,8 +1538,16 @@ def init_meter_air_state():
         "ma_nomor_order": saved.get("nomor_order", generate_nomor_order(t_uji)),
         "ma_penera_select": saved.get("nama_penera", ""),
         "ma_nama_penera": saved.get("nama_penera", ""),
-        "ma_nip_penera": saved.get("nip_penera", ""),
-        "ma_golongan_penera": saved.get("golongan_penera", ""),
+        "ma_nip_penera": (
+            saved.get("nip_penera")
+            or saved.get("nip_penera_1")
+            or ""
+        ),
+        "ma_golongan_penera": (
+            saved.get("golongan_penera")
+            or saved.get("golongan_penera_1")
+            or ""
+        ),
         "ma_sudah_disimpan_db": False,
         "ma_last_pengujian_id": None,
     }
@@ -2767,9 +2775,33 @@ def run():
                     key="ma_penera_select",
                     on_change=update_penera_ma,
                 )
-                st.text_input("Nama Penera", key="ma_nama_penera", disabled=True)
-                st.text_input("NIP", key="ma_nip_penera", disabled=True)
-                st.text_input("Golongan", key="ma_golongan_penera", disabled=True)
+
+                # Sinkronkan kembali jika NIP belum terisi
+                if (
+                    st.session_state.get("ma_penera_select")
+                    and not str(
+                        st.session_state.get("ma_nip_penera") or ""
+                    ).strip()
+                ):
+                    update_penera_ma()
+
+                st.text_input(
+                    "Nama Penera",
+                    key="ma_nama_penera",
+                    disabled=True
+                )
+
+                st.text_input(
+                    "NIP",
+                    key="ma_nip_penera",
+                    disabled=True
+                )
+
+                st.text_input(
+                    "Golongan",
+                    key="ma_golongan_penera",
+                    disabled=True
+                )
             else:
                 st.info("Data penera tidak ditemukan. Silakan input manual.")
                 st.text_input("Nama Penera", key="ma_nama_penera")
@@ -3160,6 +3192,7 @@ def run():
             st.write(f"**Tanggal Pengujian:** {data.get('tanggal_penera', '-')}")
             st.write(f"**Masa Berlaku:** {data.get('masa_berlaku_indonesia', '-')}")
             st.write(f"**Penera:** {data.get('nama_penera', '-')}")
+            st.write(f"**NIP:** {data.get('nip_penera') or '-'}")
             st.write(f"**Hasil Akhir:** {data.get('hasil_akhir', '-')}")
 
         st.markdown("---")
@@ -3297,6 +3330,25 @@ def run():
                         st.code(
                             traceback.format_exc()
                         )
+                    
+                path = st.session_state.ma_generated_files.get(
+                    "sertifikat"
+                )
+
+                if path and Path(path).is_file():
+                    with open(path, "rb") as pdf:
+                        st.download_button(
+                            "⬇️ Download Sertifikat",
+                            data=pdf.read(),
+                            file_name=Path(path).name,
+                            mime="application/pdf",
+                            use_container_width=True,
+                            key="ma_download_sertifikat",
+                        )
+                else:
+                    st.caption(
+                        "Sertifikat belum digenerate."
+                    )
                     
         with col_doc3:
             with st.container(border=True):
