@@ -3228,7 +3228,7 @@ def run():
                 st.code(traceback.format_exc())
 
         st.markdown("### Dokumen Individual")
-        col_doc1, col_doc2, col_doc3 = st.columns(3)
+        col_doc1, col_doc2, col_doc4, col_doc3 = st.columns(4)
 
         with col_doc1:
             with st.container(border=True):
@@ -3350,6 +3350,69 @@ def run():
                         "Sertifikat belum digenerate."
                     )
                     
+        # FORM_PEMINJAMAN_STANDAR_METER_AIR_V1
+
+        with col_doc4:
+            with st.container(border=True):
+                st.markdown("### ⚖️ Form Alat Standar")
+                if st.button(
+                    "Generate Form Peminjaman Alat Standar",
+                    type="primary",
+                    use_container_width=True,
+                    key="ma_generate_form_standar",
+                ):
+                    st.session_state.ma_generated_files.pop("form_standar", None)
+                    try:
+                        from tempfile import TemporaryDirectory
+                        from modules.meter_air.form_peminjaman_standar_meter_air_generator import (
+                            generate_form_peminjaman_standar_meter_air_pdf,
+                        )
+
+                        volume = str(data.get("bejana_volume_nominal") or "").strip()
+                        nomor_seri_bus = str(data.get("bejana_nomor_seri") or "").strip()
+                        if not nomor_seri_bus:
+                            gabungan = str(data.get("bejana_tipe_no_seri") or "").strip()
+                            if gabungan.lower().startswith("basah /"):
+                                nomor_seri_bus = gabungan.split("/", 1)[1].strip()
+                            else:
+                                nomor_seri_bus = gabungan
+                        if not volume or not nomor_seri_bus:
+                            raise ValueError("Lengkapi kapasitas dan nomor seri BUS di data pengujian.")
+
+                        nama_file = f"{format_nama_file_dokumen(data, 'Form_Peminjaman_Alat_Standar')}.pdf"
+                        with TemporaryDirectory(prefix="ma_form_standar_") as folder:
+                            path_standar = Path(folder) / nama_file
+                            generate_form_peminjaman_standar_meter_air_pdf(
+                                {**data, "bejana_nomor_seri": nomor_seri_bus},
+                                str(path_standar),
+                            )
+                            pdf_standar = path_standar.read_bytes()
+                        if not pdf_standar.startswith(b"%PDF") or not pdf_standar.rstrip().endswith(b"%%EOF"):
+                            raise RuntimeError("Generator tidak menghasilkan PDF lengkap.")
+
+                        # Simpan PDF per sesi, tanpa menyimpan pengujian ke Supabase.
+                        st.session_state.ma_generated_files["form_standar"] = {
+                            "filename": nama_file,
+                            "pdf": pdf_standar,
+                        }
+                        st.success("✅ Form Peminjaman Alat Standar berhasil dibuat.")
+                    except Exception as exc:
+                        st.error(f"❌ Gagal membuat Form Peminjaman Alat Standar: {exc}")
+                        st.code(traceback.format_exc())
+
+                form_standar = st.session_state.ma_generated_files.get("form_standar")
+                if form_standar:
+                    st.download_button(
+                        "⬇️ Download Form Alat Standar",
+                        data=form_standar["pdf"],
+                        file_name=form_standar["filename"],
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key="ma_download_form_standar",
+                    )
+                else:
+                    st.caption("Form alat standar belum digenerate.")
+
         with col_doc3:
             with st.container(border=True):
                 st.markdown("### 🔏 Form CTT")
