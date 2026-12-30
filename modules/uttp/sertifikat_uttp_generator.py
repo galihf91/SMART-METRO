@@ -269,6 +269,56 @@ def _is_lampiran_lpg(data):
     )
 
 
+def _is_lampiran_meter_air(data):
+    if _is_lampiran_lpg(data):
+        return False
+    nama = str(data.get("nama_alat") or "").strip()
+    daftar = data.get("daftar_alat_uttp") or []
+    if isinstance(daftar, list) and daftar and isinstance(daftar[0], dict):
+        nama = str(daftar[0].get("nama_alat") or nama).strip()
+    return nama.lower() == "meter air"
+
+
+def _volume_bus_meter_air(data):
+    preset = data.get("bejana_preset") or {}
+    kandidat = [
+        str(data.get("bejana_volume_nominal") or ""),
+        str(preset.get("volume_nominal") or "") if isinstance(preset, dict) else "",
+    ]
+    standar = data.get("alat_standar") or []
+    if not isinstance(standar, list):
+        standar = [standar]
+    kandidat.extend(str(item) for item in standar)
+    for item in kandidat:
+        match = re.search(r"\b(5000|100)\s*L\b", item, flags=re.IGNORECASE)
+        if match:
+            return f"{match.group(1)} L"
+    raise ValueError("Kapasitas Bejana Ukur Standar Meter Air belum dipilih.")
+
+
+def _berlaku_sampai_sertifikat_uttp(data):
+    tanggal_uji = data.get("tanggal_pengujian") or data.get("tanggal")
+    if not _is_lampiran_meter_air(data):
+        return tambah_satu_tahun(tanggal_uji)
+    # Default mengikuti masa berlaku modul Meter Air mandiri (5 tahun).
+    tanggal = parse_tanggal(tanggal_uji)
+    if tanggal is None:
+        raise ValueError("Tanggal pengujian Meter Air tidak valid.")
+    try:
+        return tanggal.replace(year=tanggal.year + 5)
+    except ValueError:
+        return tanggal.replace(year=tanggal.year + 5, month=2, day=28)
+
+
+def _lebar_kolom_lampiran_meter_air(data):
+    # Meter Air tanpa kolom Nama Alat; pertahankan lebar total dan posisi tabel.
+    if _pakai_nomor_alat(data):
+        # No., Merek, Model/Tipe, Nomor Seri, Nomor Alat, Kapasitas, Diameter, Kelas
+        return [w * cm for w in (1.2, 2.55, 2.7, 3.0, 2.65, 2.25, 1.95, 1.3)]
+    # No., Merek, Model/Tipe, Nomor Seri, Kapasitas, Diameter, Kelas
+    return [w * cm for w in (1.15, 2.95, 3.35, 3.70, 2.65, 2.25, 1.3)]
+
+
 def _lebar_kolom_lampiran_lpg():
     return [
         0.8 * cm,   # No.
@@ -373,6 +423,9 @@ def _kolom_lampiran(data):
             is_lpg=True,
         )
         return col_widths, False, nama_alat_uttp
+
+    if _is_lampiran_meter_air(data):
+        return _lebar_kolom_lampiran_meter_air(data), False, nama_alat_uttp
 
     pakai_kolom_nama_alat = nama_alat_uttp.strip().lower() == "timbangan"
 
@@ -529,19 +582,26 @@ def _header_lampiran_dinamis(
     pakai_kolom_nama_alat,
     is_lpg=False,
 ):
-    header = _header_tabel_lampiran(
-        pakai_kolom_nama_alat,
-        is_lpg,
-    )
+    is_meter_air = _is_lampiran_meter_air(data)
+    if is_meter_air:
+        header = [
+            "No.", "Merek", "Model / Tipe",
+            "Nomor Seri", "Kapasitas", "Diameter", "Kelas",
+        ]
+    else:
+        header = _header_tabel_lampiran(
+            pakai_kolom_nama_alat,
+            is_lpg,
+        )
 
     if _pakai_nomor_alat(data):
         indeks = _indeks_nomor_alat(
             pakai_kolom_nama_alat,
             is_lpg,
         )
-
         header.insert(indeks, "Nomor Alat")
 
+    if _pakai_nomor_alat(data) or is_meter_air:
         style_header = ParagraphStyle(
             "HeaderDinamis",
             fontName="Helvetica-Bold",
@@ -568,13 +628,34 @@ def _baris_lampiran_dinamis(
 ):
     from xml.sax.saxutils import escape
 
-    baris = _baris_data_lampiran(
-        item,
-        nomor,
-        pakai_kolom_nama_alat,
-        cell_style,
-        is_lpg=is_lpg,
-    )
+    if _is_lampiran_meter_air(data):
+        if not isinstance(item, dict):
+            return None
+
+        def teks(nilai):
+            return Paragraph(escape(str(nilai if nilai is not None else "")), cell_style)
+
+        def besaran(nilai, satuan):
+            angka = _angka_rapi_lampiran(nilai) if nilai is not None else ""
+            return f"{angka} {satuan}" if angka else ""
+
+        baris = [
+            str(nomor),
+            teks(item.get("merek", "")),
+            teks(item.get("model_tipe") or item.get("model") or item.get("tipe_no_seri", "")),
+            teks(item.get("nomor_seri", "")),
+            teks(besaran(item.get("kapasitas"), "m³/h")),
+            teks(besaran(item.get("diameter"), "mm")),
+            teks(item.get("kelas", "")),
+        ]
+    else:
+        baris = _baris_data_lampiran(
+            item,
+            nomor,
+            pakai_kolom_nama_alat,
+            cell_style,
+            is_lpg=is_lpg,
+        )
 
     if baris is None:
         return None
@@ -1077,6 +1158,23 @@ def buat_catatan_uttp(data):
 
     tahun_tanda = get_tahun_tanda(data)
 
+    # Teks diambil dari generator sertifikat Meter Air yang sudah digunakan.
+    if _is_lampiran_meter_air(data):
+        if jenis_pengujian.lower() == "tera":
+            return (
+                "Pembubuhan Tanda Tera :\n"
+                f'• Tanda Daerah D4, Tanda Pegawai Berhak H dan Tanda Tera Sah SL4 "{tahun_tanda}" '
+                "pada lemping yang dililit dengan kawat yang disegel dengan Tanda Jaminan JP8.\n"
+                "• Tanda Jaminan JP8 pada bagian yang dapat menjadi potensi dilakukan "
+                "perubahan yang mempengaruhi karakteristik kemetrologiannya."
+            )
+        return (
+            "Pembubuhan Tanda Tera Ulang :\n"
+            f'• Tanda Tera SAH SP6 "{tahun_tanda}" pada Alat Justir.\n'
+            "• Tanda Jaminan JP8 pada bagian yang dapat menjadi potensi dilakukan "
+            "perubahan yang mempengaruhi karakteristik kemetrologiannya."
+        )
+
     if jenis_pengujian.lower() == "tera":
         return (
             "Pembubuhan Tanda Tera :\n"
@@ -1402,11 +1500,7 @@ def draw_halaman_1(c, width, height, data, total_pages):
     y -= 0.65 * cm
 
     # Berlaku sampai
-    tanggal_uji = (
-        data.get("tanggal_pengujian")
-        or data.get("tanggal")
-    )
-    berlaku_sampai = tambah_satu_tahun(tanggal_uji)
+    berlaku_sampai = _berlaku_sampai_sertifikat_uttp(data)
 
     c.setFont("Helvetica", 12)
     c.drawString(content_left, y, "Berlaku sampai")
@@ -1552,11 +1646,23 @@ def draw_halaman_1(c, width, height, data, total_pages):
         width,
         f"Halaman 1 dari {total_pages}"
     )
+    _gambar_label_draf_uttp(c, width, height, data)
 
 
 # =========================================================
 # HALAMAN 2
 # =========================================================
+def _gambar_label_draf_uttp(c, width, height, data):
+    # Pratinjau lokal diberi label di seluruh halaman sebelum integrasi database.
+    if not data.get("_draft_uttp_meter_air"):
+        return
+    c.saveState()
+    c.setFillColor(colors.HexColor("#A52323"))
+    c.setFont("Helvetica-Bold", 10)
+    c.drawCentredString(width / 2, height - 0.55 * cm, "DRAF - BUKAN SKHP RESMI")
+    c.restoreState()
+
+
 def draw_halaman_2(
     c,
     width,
@@ -1648,8 +1754,10 @@ def draw_halaman_2(
         _kolom_lampiran(data)
     )
 
-    # Geser tabel ke kiri jika kolom nomor alat aktif
-    if _pakai_nomor_alat(data):
+    # Pertahankan posisi tabel lama untuk Timbangan dan LPG.
+    if _is_lampiran_meter_air(data):
+        table_margin_left = (width - sum(col_widths)) / 2
+    elif _pakai_nomor_alat(data):
         table_margin_left = 2.1 * cm
 
     table_total_width = sum(col_widths)
@@ -1870,10 +1978,13 @@ def draw_halaman_2(
                     + daftar_standar[-1]
                 )
 
-            standar_text = (
-                "Anak Timbangan Standar Kelas "
-                f"{kelas_standar_text}"
-            )
+            if _is_lampiran_meter_air(data):
+                standar_text = f"Bejana Ukur Standar {_volume_bus_meter_air(data)}"
+            else:
+                standar_text = (
+                    "Anak Timbangan Standar Kelas "
+                    f"{kelas_standar_text}"
+                )
 
             c.drawString(
                 value_x,
@@ -1899,7 +2010,9 @@ def draw_halaman_2(
             c.drawString(
                 value_x,
                 y,
-                "Direktorat Metrologi Bandung"
+                str(data.get("standar_telusuran") or "Direktorat Metrologi")
+                if _is_lampiran_meter_air(data)
+                else "Direktorat Metrologi Bandung"
             )
 
             y -= 0.8 * cm
@@ -2081,6 +2194,7 @@ def draw_halaman_2(
                 f"dari {total_pages}"
             )
         )
+        _gambar_label_draf_uttp(c, width, height, data)
 
 
 # =========================================================
@@ -2104,6 +2218,15 @@ def generate_sertifikat_uttp_pdf(
 
     if not isinstance(daftar_rincian, list):
         daftar_rincian = []
+
+    if _is_lampiran_meter_air(data):
+        _volume_bus_meter_air(data)
+        _berlaku_sampai_sertifikat_uttp(data)
+        if any(
+            isinstance(item, dict) and str(item.get("nama_alat") or "Meter Air").strip().lower() != "meter air"
+            for item in daftar_rincian
+        ):
+            raise ValueError("Lampiran Meter Air tidak boleh tercampur dengan jenis UTTP lain.")
 
     maksimal_baris = 20
 
