@@ -1,6 +1,6 @@
-
 from pathlib import Path
 from datetime import datetime, date
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -60,7 +60,11 @@ def _fmt_number(value, decimals=3, strip_zero=True):
 
 
 def _p(text, style):
-    return Paragraph(str(text or ""), style)
+    # Nilai isian dianggap teks biasa; pertahankan pemisah baris milik template.
+    teks = "" if text is None else str(text)
+    if teks == "Volume yang diukur<br/>Vm = 5 - 6 (Vm2 - Vm1)":
+        return Paragraph(teks, style)
+    return Paragraph(escape(teks), style)
 
 
 def generate_cerapan_meter_air_pdf(data, output_path):
@@ -90,6 +94,9 @@ def generate_cerapan_meter_air_pdf(data, output_path):
     - hasil_pengujian: list 3 dict
     - hasil_akhir / hasil
     - nama_penera / penera_1
+    - asal_modul="uttp" mengaktifkan opsi nomor order, nomor alat
+      (tampilkan_nomor_alat), dan penera kedua (jumlah_penera=2).
+    Tanpa penanda asal_modul, format modul Meter Air mandiri tetap berlaku.
     """
 
     output_path = Path(output_path)
@@ -168,215 +175,59 @@ def generate_cerapan_meter_air_pdf(data, output_path):
     story = []
 
     # =====================================================
-    # HEADER CERAPAN
+    # HEADER / JUDUL
     # =====================================================
-    
-    nomor_order = str(
-        data.get(
-            "nomor_order",
-            ""
-        )
-        or ""
-    ).strip()
-    
     header = Table(
         [
             [
                 _p(
                     "CERAPAN PENGUJIAN METER AIR",
                     styles["title"]
-                ),
-                "Halaman",
-                "1 dari 1",
-            ],
-            [
-                "",
-                "Nomor Order",
-                nomor_order,
-            ],
+                )
+            ]
         ],
-    
-        # Total = 19 cm
-        colWidths=[
-            13.60 * cm,   # Judul
-            2.80 * cm,    # Label kanan
-            2.60 * cm,    # Nilai kanan
-        ],
-    
-        rowHeights=[
-            0.60 * cm,
-            0.60 * cm,
-        ],
+        colWidths=[19.0 * cm],
+        rowHeights=[0.7 * cm],
     )
-    
+
     header.setStyle(
         TableStyle(
             [
-                # =================================================
-                # JUDUL KIRI MERGE 2 BARIS
-                # =================================================
-                (
-                    "SPAN",
-                    (0, 0),
-                    (0, 1),
-                ),
-    
-                # =================================================
-                # GARIS / BORDER
-                # =================================================
-                (
-                    "BOX",
-                    (0, 0),
-                    (-1, -1),
-                    0.55,
-                    colors.black,
-                ),
-    
-                # Garis vertikal semua kolom
-                (
-                    "LINEBEFORE",
-                    (1, 0),
-                    (1, -1),
-                    0.55,
-                    colors.black,
-                ),
-    
-                (
-                    "LINEBEFORE",
-                    (2, 0),
-                    (2, -1),
-                    0.55,
-                    colors.black,
-                ),
-    
-                # Garis horizontal hanya area kanan
-                (
-                    "LINEBELOW",
-                    (1, 0),
-                    (2, 0),
-                    0.55,
-                    colors.black,
-                ),
-    
-                # =================================================
-                # POSISI
-                # =================================================
-                (
-                    "VALIGN",
-                    (0, 0),
-                    (-1, -1),
-                    "MIDDLE",
-                ),
-    
-                (
-                    "ALIGN",
-                    (0, 0),
-                    (-1, -1),
-                    "CENTER",
-                ),
-    
-                # =================================================
-                # JUDUL
-                # =================================================
-                (
-                    "FONTNAME",
-                    (0, 0),
-                    (0, 1),
-                    "Helvetica-Bold",
-                ),
-    
-                (
-                    "FONTSIZE",
-                    (0, 0),
-                    (0, 1),
-                    9,
-                ),
-    
-                # =================================================
-                # LABEL KANAN
-                # =================================================
-                (
-                    "FONTNAME",
-                    (1, 0),
-                    (1, 1),
-                    "Helvetica",
-                ),
-    
-                (
-                    "FONTSIZE",
-                    (1, 0),
-                    (1, 1),
-                    8,
-                ),
-    
-                # =================================================
-                # NILAI KANAN
-                # =================================================
-                (
-                    "FONTNAME",
-                    (2, 0),
-                    (2, 1),
-                    "Helvetica",
-                ),
-    
-                (
-                    "FONTSIZE",
-                    (2, 0),
-                    (2, 0),
-                    8,
-                ),
-    
-                # Nomor order sedikit lebih kecil
-                (
-                    "FONTSIZE",
-                    (2, 1),
-                    (2, 1),
-                    7,
-                ),
-    
-                # =================================================
-                # PADDING
-                # =================================================
-                (
-                    "LEFTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    2,
-                ),
-    
-                (
-                    "RIGHTPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    2,
-                ),
-    
-                (
-                    "TOPPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    0,
-                ),
-    
-                (
-                    "BOTTOMPADDING",
-                    (0, 0),
-                    (-1, -1),
-                    0,
-                ),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
             ]
         )
     )
-    
+
     story.append(header)
-    
-    # Jarak ke bagian berikutnya
-    story.append(
-        Spacer(
-            1,
-            0.24 * cm
+
+    # =====================================================
+    # GARIS PEMISAH JUDUL DAN ISI
+    # =====================================================
+    garis_judul = Table(
+        [[""]],
+        colWidths=[19.0 * cm],
+        rowHeights=[0.12 * cm],
+    )
+
+    garis_judul.setStyle(
+        TableStyle(
+            [
+                ("LINEABOVE", (0, 0), (-1, 0), 1.6, colors.black),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.55, colors.black),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]
         )
     )
+
+    story.append(garis_judul)
+    story.append(Spacer(1, 0.18 * cm))
+
     # =====================================================
     # IDENTITAS
     # =====================================================
@@ -387,6 +238,23 @@ def generate_cerapan_meter_air_pdf(data, output_path):
             or data.get("tanggal")
         )
     )
+
+    # Modul Meter Air mandiri tetap menggunakan format identitas asal.
+    # Kolom tambahan ini hanya aktif bila dipanggil oleh UTTP Umum.
+    dari_uttp = data.get("asal_modul") == "uttp"
+    tambahan_identitas = []
+    if dari_uttp and data.get("nomor_order"):
+        tambahan_identitas.append([
+            _p("Nomor Order", styles["label"]),
+            _p(":", styles["label"]),
+            _p(data["nomor_order"], styles["label"]),
+        ])
+    if dari_uttp and data.get("tampilkan_nomor_alat"):
+        tambahan_identitas.append([
+            _p("No. Alat / No. Pabrik", styles["label"]),
+            _p(":", styles["label"]),
+            _p(data.get("nomor_alat") or "-", styles["label"]),
+        ])
 
     identitas = Table(
         [
@@ -405,17 +273,17 @@ def generate_cerapan_meter_air_pdf(data, output_path):
                 _p(":", styles["label"]),
                 _p(tanggal_pengujian, styles["label"]),
             ],
-        ],
+        ] + tambahan_identitas,
         colWidths=[
             3.7 * cm,
             0.35 * cm,
             14.95 * cm,
         ],
-        rowHeights=[
-            0.48 * cm,
-            0.62 * cm,
-            0.48 * cm,
-        ],
+        rowHeights=(
+            [None] * (3 + len(tambahan_identitas))
+            if dari_uttp
+            else [0.48 * cm, 0.62 * cm, 0.48 * cm]
+        ),
     )
 
     identitas.setStyle(
@@ -628,7 +496,7 @@ def generate_cerapan_meter_air_pdf(data, output_path):
     # =====================================================
     # TABEL HASIL PENGUJIAN
     # =====================================================
-    hasil = data.get("hasil_pengujian", [])
+    hasil = list(data.get("hasil_pengujian") or [])
 
     while len(hasil) < 3:
         hasil.append({})
@@ -965,6 +833,18 @@ def generate_cerapan_meter_air_pdf(data, output_path):
         or ""
     )
 
+    penera_tambahan = []
+    if (
+        dari_uttp
+        and str(data.get("jumlah_penera") or 1) == "2"
+        and str(data.get("penera_2") or "").strip()
+    ):
+        penera_tambahan.append([
+            _p("2.", styles["label"]),
+            _p(data["penera_2"], styles["label"]),
+            "",
+        ])
+
     penera_table = Table(
         [
             [
@@ -982,7 +862,7 @@ def generate_cerapan_meter_air_pdf(data, output_path):
                 _p(nama_penera, styles["label"]),
                 "",
             ],
-        ],
+        ] + penera_tambahan,
         colWidths=[
             1.6 * cm,
             6.5 * cm,
@@ -992,7 +872,7 @@ def generate_cerapan_meter_air_pdf(data, output_path):
             0.45 * cm,
             0.45 * cm,
             0.55 * cm,
-        ],
+        ] + [0.55 * cm] * len(penera_tambahan),
     )
 
     penera_table.setStyle(
