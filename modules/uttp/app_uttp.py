@@ -1,4 +1,5 @@
 import re
+import math
 import traceback
 from time import monotonic
 from datetime import date
@@ -37,6 +38,25 @@ def find_project_root():
 
 PROJECT_ROOT = find_project_root()
 OUTPUT_DIR = PROJECT_ROOT / "output" / "uttp"
+
+BEJANA_PRESET_UTTP = {
+    "100 L": {
+        "merek": "ANKATAMA",
+        "tipe_no_seri": "Basah / ATM 01324 / 2022",
+        "volume_nominal": "100 L",
+        "koefisien_muai": "0,0000477 / °C",
+        "sb": 0.005,
+        "waktu_tetesan": "30 s",
+    },
+    "5000 L": {
+        "merek": "ANKATAMA",
+        "tipe_no_seri": "Basah / ATM 01321",
+        "volume_nominal": "5000 L",
+        "koefisien_muai": "0,0000477 / °C",
+        "sb": 0.0,
+        "waktu_tetesan": "30 s",
+    },
+}
 
 # =====================================================================
 # NOMOR ORDER UTTP: PAKAI ULANG JIKA PERUSAHAAN + TANGGAL SAMA
@@ -1802,6 +1822,18 @@ def get_or_create_master_uttp_umum(
         "status": "aktif",
     }
 
+    if jenis_uttp == "Meter Air":
+        diameter = angka_numeric_uttp(rincian.get("diameter"))
+        if diameter is None or not math.isfinite(diameter) or diameter <= 0:
+            raise ValueError("Diameter Meter Air harus berupa angka positif.")
+        payload_uttp.update({
+            "satuan_kapasitas": "m³/h",
+            "diameter": diameter,
+            "satuan_diameter": "mm",
+            "daya_baca": None,
+            "satuan_daya_baca": None,
+        })
+
     # =====================================================
     # ID MASTER UTTP DARI RIWAYAT / EDIT
     # =====================================================
@@ -1986,7 +2018,7 @@ def get_or_create_master_uttp_umum(
 # SIMPAN PENGUJIAN UTTP UMUM
 # =========================================================
 def simpan_pengujian_uttp_umum_ke_supabase(
-    data
+    data, *, konfirmasi_meter_air=False, terbitkan_meter_air=False
 ):
     """
     Struktur:
@@ -2004,6 +2036,19 @@ def simpan_pengujian_uttp_umum_ke_supabase(
     if not data:
         raise ValueError(
             "Data pengujian UTTP belum tersedia."
+        )
+
+    is_meter_air = data.get("nama_alat") == "Meter Air"
+    ada_meter_air = any(
+        item.get("nama_alat") == "Meter Air"
+        for item in (data.get("daftar_rincian_uttp") or [])
+        if isinstance(item, dict)
+    )
+    if ada_meter_air and not is_meter_air:
+        raise ValueError("Meter Air tidak boleh tercampur dengan jenis UTTP lain.")
+    if is_meter_air:
+        return simpan_pengujian_meter_air_uttp(
+            data, konfirmasi=konfirmasi_meter_air, terbitkan=terbitkan_meter_air
         )
 
     supabase = get_supabase_uttp()
@@ -2358,7 +2403,6 @@ def simpan_pengujian_uttp_umum_ke_supabase(
 
 
             })
-
         # =================================================
         # 2. PAYLOAD HEADER PENGUJIAN
         # =================================================
@@ -2403,9 +2447,7 @@ def simpan_pengujian_uttp_umum_ke_supabase(
             ),
 
             "berlaku_sampai": (
-                berlaku_sampai_uttp(
-                    tanggal_pengujian
-                )
+                berlaku_sampai_uttp(tanggal_pengujian)
             ),
 
             "data_pengujian": (
@@ -2464,7 +2506,7 @@ def simpan_pengujian_uttp_umum_ke_supabase(
             if not response_relasi.data:
                 raise RuntimeError(
                     "Relasi pengujian dan UTTP "
-                    "gagal disimpan."
+                    "gagal disimpan secara lengkap."
                 )
 
             return {
@@ -2798,7 +2840,7 @@ def simpan_pengujian_uttp_umum_ke_supabase(
 
         return hasil_simpan
 
-    except Exception:
+    except Exception as exc:
 
         # =================================================
         # ROLLBACK HEADER BARU
@@ -2852,6 +2894,437 @@ def simpan_pengujian_uttp_umum_ke_supabase(
 # =========================================================
 # AMBIL RIWAYAT PENGUJIAN UTTP UMUM
 # =========================================================
+def _id_ma_uttp(value, label="ID"):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} tidak valid.")
+    try:
+        angka = int(value)
+        if angka <= 0 or float(value) != angka:
+            raise ValueError
+        return angka
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} tidak valid.") from None
+
+
+def _snapshot_identitas_ma_uttp(item):
+    return {k: str(item.get(k) or "").strip() for k in (
+        "nama_alat", "merek", "model_tipe", "nomor_seri", "nomor_alat",
+        "kapasitas", "diameter", "kelas",
+    )}
+
+
+def _relasi_ma_uttp(supabase, pengujian_id):
+    return ambil_semua_baris(
+        supabase, "pengujian_uttp",
+        "id, pengujian_id, uttp_id, urutan, hasil, data_detail",
+        filter_kolom="pengujian_id", filter_nilai=[pengujian_id],
+    )
+
+
+def _header_ma_uttp(supabase, pengujian_id):
+    rows = (supabase.table("pengujian").select("*")
+            .eq("id", pengujian_id).limit(1).execute()).data or []
+    if not rows:
+        raise ValueError("Pengujian sumber tidak ditemukan.")
+    row = rows[0]
+    detail = row.get("data_pengujian") or {}
+    if (str(detail.get("schema_uttp_umum")) != "1"
+            or detail.get("subjenis_uttp_umum") != "Meter Air"
+            or row.get("uttp_id") is not None):
+        raise ValueError("Pengujian sumber bukan Meter Air UTTP Umum.")
+    return row
+
+
+def _filter_revision_ma_uttp(query, revision):
+    kolom = "data_pengujian->>revision_meter_air_uttp"
+    return query.is_(kolom, "null") if revision is None else query.eq(kolom, revision)
+
+
+def _payload_header_ma_uttp(data, perusahaan_id, revision, status):
+    rincian = data["daftar_rincian_uttp"]
+    detail = {
+        "schema_uttp_umum": 1,
+        "subjenis_uttp_umum": "Meter Air",
+        "nama_alat": "Meter Air",
+        "jumlah_alat": len(rincian),
+        "pemilik": str(data["pemilik"]).strip(),
+        "alamat": str(data["alamat"]).strip(),
+        "jenis_layanan": "UTTP Umum",
+        "tampilkan_nomor_alat": bool(data.get("tampilkan_nomor_alat")),
+        "lokasi_pengujian": data.get("lokasi_pengujian") or "",
+        "lokasi": data.get("lokasi") or "",
+        "metode": "Perbandingan Langsung",
+        "alat_standar": data["alat_standar"],
+        "daftar_alat_standar_peminjaman": data.get("daftar_alat_standar_peminjaman") or [],
+        "nip_penera_1": str(data.get("nip_penera_1") or "").strip(),
+        "golongan_penera_1": str(data.get("golongan_penera_1") or "").strip(),
+        "nip_penera_2": str(data.get("nip_penera_2") or "").strip(),
+        "golongan_penera_2": str(data.get("golongan_penera_2") or "").strip(),
+        "bejana_volume_nominal": data["bejana_volume_nominal"],
+        "bejana_preset": _bejana_cerapan_ma_uttp(data),
+        "jumlah_sampel_cerapan": sum(bool(r.get("data_cerapan")) for r in rincian),
+        "hasil_kegiatan_dikonfirmasi": True,
+        "status_skhp_uttp_meter_air": status,
+        "revision_meter_air_uttp": revision,
+    }
+    if data.get("standar_telusuran"):
+        detail["standar_telusuran"] = data["standar_telusuran"]
+    return {
+        "perusahaan_id": perusahaan_id, "uttp_id": None,
+        "tanggal_pengujian": str(data["tanggal_pengujian"]),
+        "tanggal_sertifikat": str(data["tanggal_sertifikat"]),
+        "jenis_pengujian": data["jenis_pengujian"], "hasil": "SAH",
+        "nomor_order": str(data["nomor_order"]).strip(),
+        "nomor_sertifikat": str(data["nomor_sertifikat"]).strip(),
+        "penera_1": str(data["penera_1"]).strip(),
+        "penera_2": (str(data.get("penera_2") or "").strip() or None)
+                    if int(data.get("jumlah_penera") or 1) == 2 else None,
+        "berlaku_sampai": berlaku_sampai_meter_air_uttp(data["tanggal_pengujian"]),
+        "data_pengujian": detail,
+    }
+
+
+def _payload_relasi_ma_uttp(data, rincian, uttp_id, urutan):
+    cerapan = dict(rincian.get("data_cerapan") or {})
+    if cerapan:
+        cerapan.update(hitung_cerapan_meter_air_uttp(
+            cerapan["hasil_pengujian"], _bejana_cerapan_ma_uttp(data)["sb"]
+        ))
+    return {
+        "uttp_id": uttp_id,
+        "urutan": urutan,
+        # SAH adalah keputusan kegiatan yang telah dikonfirmasi penera.
+        "hasil": "SAH",
+        "data_detail": {
+            "nomor_alat": str(rincian.get("nomor_alat") or "").strip(),
+            "nama_pemilik": "", "alamat": "", "perusahaan_id": None,
+            "diameter": str(rincian["diameter"]).strip(), "satuan_diameter": "mm",
+            "sample_cerapan": bool(cerapan),
+            "hasil_cerapan": _status_cerapan_ma_uttp(data, rincian),
+            "identitas_meter_air": _snapshot_identitas_ma_uttp(rincian),
+            "cerapan": cerapan,
+        },
+    }
+
+
+def _master_snapshot_ma_uttp(master):
+    return {k: master.get(k) for k in (
+        "perusahaan_id", "jenis_uttp", "merk", "tipe", "nomor_seri",
+        "kapasitas", "satuan_kapasitas", "diameter", "satuan_diameter",
+        "daya_baca", "satuan_daya_baca", "interval_skala_verifikasi",
+        "kelas", "status",
+    )}
+
+
+def _identitas_master_sesuai_ma_uttp(master, snapshot):
+    return (
+        str(master.get("merk") or "").strip() == snapshot.get("merek", "")
+        and str(master.get("tipe") or "").strip() == snapshot.get("model_tipe", "")
+        and str(master.get("nomor_seri") or "").strip() == snapshot.get("nomor_seri", "")
+        and angka_numeric_uttp(master.get("kapasitas")) == angka_numeric_uttp(snapshot.get("kapasitas"))
+        and angka_numeric_uttp(master.get("diameter")) == angka_numeric_uttp(snapshot.get("diameter"))
+        and str(master.get("kelas") or "").strip() == snapshot.get("kelas", "")
+    )
+
+
+def simpan_pengujian_meter_air_uttp(data, *, konfirmasi=False, terbitkan=False):
+    """Simpan data baru atau edit khusus Meter Air, tanpa mengubah alur Timbangan."""
+    from uuid import uuid4
+    import copy
+
+    if not konfirmasi or not terbitkan:
+        raise ValueError("Penyimpanan Meter Air ke Supabase hanya melalui Generate Sertifikat.")
+    _validasi_simpan_meter_air_uttp(data)
+    edit_id = _id_ma_uttp(data.get("_edit_pengujian_id"), "ID edit")
+    edit_state = _id_ma_uttp(st.session_state.get("uttp_edit_pengujian_id"), "ID edit sesi")
+    tersimpan = _id_ma_uttp(st.session_state.get("uttp_ma_pengujian_tersimpan"), "ID tersimpan")
+    # Setelah Generate, ID ini tetap menjadi target edit meskipun form/cerapan
+    # diubah. Jangan pernah kembali ke INSERT karena nomor dokumen diubah.
+    if tersimpan is not None and tersimpan != edit_id:
+        raise ValueError("ID pengujian tersimpan belum sinkron. Buka Edit Pengujian di Riwayat UTTP.")
+    if edit_state is not None and edit_state != edit_id:
+        raise ValueError("ID edit form berbeda dari sesi. Buka kembali riwayat.")
+    sumber_id = _id_ma_uttp(data.get("_ma_sumber_pengujian_id"), "ID sumber")
+    if edit_id is not None and sumber_id != edit_id:
+        raise ValueError("Sumber edit Meter Air tidak sesuai. Buka kembali riwayat.")
+    supabase = get_supabase_uttp()
+    rincian = data["daftar_rincian_uttp"]
+    ids_input = [_id_ma_uttp(item.get("_uttp_id"), "ID alat") for item in rincian]
+    ids_ada = [i for i in ids_input if i is not None]
+    if len(ids_ada) != len(set(ids_ada)):
+        raise ValueError("Satu alat tidak boleh digunakan dua kali dalam satu kegiatan.")
+
+    # Seluruh pemeriksaan dilakukan sebelum operasi tulis.
+    sumber = _header_ma_uttp(supabase, sumber_id) if sumber_id is not None else None
+    detail_sumber = (sumber or {}).get("data_pengujian") or {}
+    if str(detail_sumber.get("status_skhp_uttp_meter_air", "")).startswith("DIPROSES"):
+        raise ValueError("Pengujian sumber sedang diproses / memerlukan pemeriksaan admin.")
+    relasi_sumber = _relasi_ma_uttp(supabase, sumber_id) if sumber else []
+    relasi_sumber.sort(key=lambda r: (int(r.get("urutan") or 0), r["id"]))
+    sumber_per_uttp = {r["uttp_id"]: r for r in relasi_sumber}
+    if any(i not in sumber_per_uttp for i in ids_ada):
+        raise ValueError("Master alat tidak berasal dari riwayat yang dipilih.")
+    if edit_id is not None:
+        if detail_sumber.get("revision_meter_air_uttp") != data.get("_ma_revision"):
+            raise ValueError("Data telah diperbarui oleh sesi lain. Buka ulang riwayat.")
+        if len(relasi_sumber) != int(detail_sumber.get("jumlah_alat") or 0):
+            raise ValueError("Jumlah relasi lama tidak lengkap; periksa Supabase dahulu.")
+        if [r.get("urutan") for r in relasi_sumber] != list(range(1, len(relasi_sumber)+1)):
+            raise ValueError("Urutan relasi lama tidak konsisten; periksa Supabase dahulu.")
+        # UI menghapus/menambah unit dari akhir daftar; jangan pindahkan ID
+        # master lama ke posisi lain karena dapat mengubah unit yang salah.
+        for i, uid in enumerate(ids_input):
+            if uid is not None and (i >= len(relasi_sumber) or relasi_sumber[i]["uttp_id"] != uid):
+                raise ValueError("Urutan unit lama berubah. Buka kembali riwayat dan edit unit sesuai urutan.")
+    nomor = str(data["nomor_sertifikat"]).strip()
+    query = supabase.table("pengujian").select("id").eq("nomor_sertifikat", nomor)
+    if edit_id is not None:
+        query = query.neq("id", edit_id)
+    if query.limit(1).execute().data:
+        raise ValueError("Nomor sertifikat sudah digunakan oleh pengujian lain.")
+
+    masters = {}
+    for uid in ids_ada:
+        rows = supabase.table("uttp").select("*").eq("id", uid).limit(1).execute().data or []
+        if not rows or rows[0].get("jenis_uttp") != "Meter Air":
+            raise ValueError(f"Master Meter Air ID {uid} tidak ditemukan / tidak sesuai.")
+        masters[uid] = rows[0]
+
+    # Cerapan harus dikosongkan oleh alur Pengujian Baru dari riwayat.
+    # Jangan menyalin data hasil pengukuran dari kegiatan sumber.
+    if sumber and edit_id is None:
+        for item in rincian:
+            uid = item.get("_uttp_id")
+            if uid is None or not item.get("data_cerapan"):
+                continue
+            old = (sumber_per_uttp[_id_ma_uttp(uid)].get("data_detail") or {}).get("cerapan") or {}
+            old_token = old.get("id_cerapan_uttp")
+            new_token = item["data_cerapan"].get("id_cerapan_uttp")
+            if not new_token or new_token == old_token:
+                raise ValueError("Isi dan simpan cerapan baru untuk kegiatan tera ulang.")
+
+    revision = uuid4().hex
+    pengujian_id = edit_id
+    lock_berhasil = False
+    lock_dicoba = False
+    header_baru_dicoba = False
+    master_baru = []
+    master_diperbarui = {}
+    relasi_baru = []
+    relasi_disentuh = []
+    relasi_hapus_dicoba = []
+    status_akhir = "TERBIT"
+    try:
+        if edit_id is not None:
+            # Compare-and-set versi header; menahan edit/unduh ulang lain.
+            lock_detail = dict(detail_sumber, revision_meter_air_uttp=revision,
+                               status_skhp_uttp_meter_air="DIPROSES_EDIT")
+            lock_dicoba = True
+            q = supabase.table("pengujian").update({"data_pengujian": lock_detail}).eq("id", edit_id)
+            res_lock = _filter_revision_ma_uttp(q, data.get("_ma_revision")).execute()
+            if not res_lock.data:
+                lock_dicoba = False
+                raise ValueError("Data sedang diedit oleh sesi lain. Buka ulang riwayat.")
+            lock_berhasil = True
+
+        # Jika hanya mengedit SKHP/nomor order dari riwayat, jangan
+        # mengembalikan alamat master perusahaan ke snapshot tahun lama.
+        perusahaan_id = None
+        if sumber and _uttp_nama_normal(data["pemilik"]) == _uttp_nama_normal(detail_sumber.get("pemilik")):
+            id_perusahaan_sumber = sumber.get("perusahaan_id")
+            if id_perusahaan_sumber is not None:
+                baris_perusahaan = (supabase.table("perusahaan").select("id, nama_perusahaan, alamat")
+                                    .eq("id", id_perusahaan_sumber).limit(1).execute()).data or []
+                if baris_perusahaan:
+                    perusahaan_id = id_perusahaan_sumber
+                    perubahan = {}
+                    alamat_baru = str(data["alamat"]).strip()
+                    if alamat_baru != str(detail_sumber.get("alamat") or "").strip():
+                        perubahan["alamat"] = alamat_baru
+                    nama_baru = str(data["pemilik"]).strip()
+                    if nama_baru != str(detail_sumber.get("pemilik") or "").strip():
+                        perubahan["nama_perusahaan"] = nama_baru
+                    if perubahan:
+                        respon_perusahaan = supabase.table("perusahaan").update(perubahan).eq("id", perusahaan_id).execute()
+                        if not respon_perusahaan.data:
+                            raise RuntimeError("Master perusahaan gagal diperbarui.")
+        if perusahaan_id is None:
+            perusahaan_id = simpan_atau_update_perusahaan_uttp(supabase, data["pemilik"], data["alamat"])
+        payloads = []
+        for i, (item, uid) in enumerate(zip(rincian, ids_input), 1):
+            master = masters.get(uid)
+            if master and master.get("perusahaan_id") == perusahaan_id:
+                identitas = _snapshot_identitas_ma_uttp(item)
+                snapshot_lama = (sumber_per_uttp[uid].get("data_detail") or {}).get("identitas_meter_air") or {}
+                # Koreksi data historis tidak boleh mengembalikan master yang
+                # sudah berubah pada kegiatan berikutnya ke identitas lama.
+                update_master = not _identitas_master_sesuai_ma_uttp(master, identitas)
+                if edit_id is not None and snapshot_lama and not _identitas_master_sesuai_ma_uttp(master, snapshot_lama):
+                    update_master = False
+                if update_master:
+                    master_diperbarui[uid] = _master_snapshot_ma_uttp(master)
+                    uid_hasil, baru = get_or_create_master_uttp_umum(supabase, perusahaan_id, dict(item, _uttp_id=uid))
+                else:
+                    uid_hasil, baru = uid, False
+            else:
+                uid_hasil, baru = get_or_create_master_uttp_umum(supabase, perusahaan_id, dict(item, _uttp_id=None))
+            if baru:
+                master_baru.append(uid_hasil)
+            payloads.append(_payload_relasi_ma_uttp(data, item, uid_hasil, i))
+
+        # Header baru berstatus proses sampai seluruh relasi berhasil tersimpan.
+        header_final = _payload_header_ma_uttp(data, perusahaan_id, revision, status_akhir)
+        if edit_id is not None:
+            for i, relasi in enumerate(payloads):
+                if i < len(relasi_sumber):
+                    lama = relasi_sumber[i]
+                    relasi_disentuh.append(lama)
+                    respon = (supabase.table("pengujian_uttp").update(relasi)
+                              .eq("id", lama["id"]).eq("pengujian_id", edit_id).execute())
+                    if not respon.data:
+                        raise RuntimeError(f"Relasi unit {i+1} gagal diperbarui.")
+                else:
+                    respon = supabase.table("pengujian_uttp").insert(dict(relasi, pengujian_id=edit_id)).execute()
+                    if not respon.data:
+                        raise RuntimeError(f"Relasi tambahan unit {i+1} gagal disimpan.")
+                    relasi_baru.extend(r["id"] for r in respon.data)
+            # Hanya relasi milik kegiatan ini yang dihapus, master tetap utuh.
+            for lama in relasi_sumber[len(payloads):]:
+                relasi_hapus_dicoba.append(lama)
+                respon = (supabase.table("pengujian_uttp").delete()
+                          .eq("id", lama["id"]).eq("pengujian_id", edit_id).execute())
+                if not respon.data:
+                    raise RuntimeError("Relasi unit yang tidak lagi tercantum gagal dihapus.")
+        else:
+            sementara = copy.deepcopy(header_final)
+            sementara["data_pengujian"]["status_skhp_uttp_meter_air"] = "DIPROSES_SIMPAN"
+            # Cek lagi tepat sebelum insert; constraint unik database tetap
+            # diperlukan jika dua sesi memakai nomor sama secara bersamaan.
+            if supabase.table("pengujian").select("id").eq("nomor_sertifikat", nomor).limit(1).execute().data:
+                raise ValueError("Nomor sertifikat baru saja digunakan pengujian lain.")
+            header_baru_dicoba = True
+            respon = supabase.table("pengujian").insert(sementara).execute()
+            if not respon.data:
+                raise RuntimeError("Header pengujian gagal disimpan.")
+            pengujian_id = respon.data[0]["id"]
+            respon = supabase.table("pengujian_uttp").insert([
+                dict(relasi, pengujian_id=pengujian_id) for relasi in payloads
+            ]).execute()
+            if not respon.data or len(respon.data) != len(payloads):
+                raise RuntimeError("Relasi pengujian gagal disimpan secara lengkap.")
+
+        # Verifikasi relasi sebelum mengubah status dokumen menjadi TERBIT.
+        relasi_akhir = _relasi_ma_uttp(supabase, pengujian_id)
+        aktual = sorted(relasi_akhir, key=lambda r: int(r.get("urutan") or 0))
+        if len(aktual) != len(payloads) or any(
+            any(a.get(k) != b.get(k) for k in ("uttp_id", "urutan", "hasil", "data_detail"))
+            for a, b in zip(aktual, payloads)
+        ):
+            raise RuntimeError("Verifikasi hasil penyimpanan relasi gagal.")
+
+        final = _filter_revision_ma_uttp(
+            supabase.table("pengujian").update(header_final).eq("id", pengujian_id),
+            revision,
+        ).execute()
+        if not final.data:
+            raise RuntimeError("Status akhir pengujian gagal diperbarui.")
+        # Pastikan nilai yang benar-benar tersimpan sama dengan data PDF.
+        header_simpan = final.data[0]
+        if any(header_simpan.get(field) != header_final[field] for field in (
+            "nomor_order", "nomor_sertifikat", "tanggal_pengujian", "tanggal_sertifikat",
+            "berlaku_sampai", "hasil", "penera_1", "penera_2", "data_pengujian",
+        )):
+            raise RuntimeError("Header tersimpan tidak sesuai dengan data sertifikat.")
+        return {
+            "mode": "edit" if edit_id is not None else "baru",
+            "pengujian": final.data, "pengujian_uttp": aktual,
+            "uttp_ids": [r["uttp_id"] for r in aktual],
+        }
+    except Exception as exc:
+        # Kompensasi REST, bukan transaksi database tunggal. Hanya pulihkan
+        # baris yang benar-benar milik kegiatan ini / master yang disentuh.
+        masalah = []
+        boleh_pulihkan = True
+        if edit_id is not None and lock_dicoba:
+            try:
+                sekarang = _header_ma_uttp(supabase, edit_id)
+                boleh_pulihkan = sekarang.get("data_pengujian", {}).get("revision_meter_air_uttp") == revision
+            except Exception as er:
+                boleh_pulihkan = False
+                masalah.append(f"verifikasi lock: {er}")
+            if not boleh_pulihkan and lock_berhasil:
+                masalah.append("Versi pengujian berubah; hentikan rollback otomatis.")
+        if edit_id is not None and lock_dicoba and boleh_pulihkan:
+            try:
+                # Termasuk insert yang mungkin berhasil walaupun respons terputus.
+                ids_lama = {r["id"] for r in relasi_sumber}
+                for r in _relasi_ma_uttp(supabase, edit_id):
+                    if r["id"] not in ids_lama:
+                        supabase.table("pengujian_uttp").delete().eq("id", r["id"]).eq("pengujian_id", edit_id).execute()
+                existing = {r["id"] for r in _relasi_ma_uttp(supabase, edit_id)}
+                for lama in relasi_disentuh + relasi_hapus_dicoba:
+                    payload = {k: lama[k] for k in ("uttp_id", "urutan", "hasil", "data_detail")}
+                    if lama["id"] in existing:
+                        supabase.table("pengujian_uttp").update(payload).eq("id", lama["id"]).eq("pengujian_id", edit_id).execute()
+                    else:
+                        supabase.table("pengujian_uttp").insert(dict(payload, id=lama["id"], pengujian_id=edit_id)).execute()
+                # Validasi pemulihan sebelum melepas status lock.
+                now_rel = _relasi_ma_uttp(supabase, edit_id)
+                if sorted(now_rel, key=lambda r:r["id"]) != sorted(relasi_sumber, key=lambda r:r["id"]):
+                    raise RuntimeError("Relasi lama belum pulih sepenuhnya.")
+            except Exception as er:
+                masalah.append(f"relasi pengujian {edit_id}: {er}")
+        if edit_id is None and header_baru_dicoba and pengujian_id is None:
+            try:
+                # Jika insert berhasil tetapi respons tidak diterima, cari
+                # dengan token UUID kegiatan ini, bukan nomor sertifikat.
+                rows = (supabase.table("pengujian").select("id")
+                        .eq("data_pengujian->>revision_meter_air_uttp", revision)
+                        .limit(1).execute()).data or []
+                if rows:
+                    pengujian_id = rows[0]["id"]
+            except Exception as er:
+                masalah.append(f"verifikasi header baru: {er}")
+        if edit_id is None and pengujian_id is not None:
+            try:
+                supabase.table("pengujian_uttp").delete().eq("pengujian_id", pengujian_id).execute()
+                supabase.table("pengujian").delete().eq("id", pengujian_id).execute()
+            except Exception as er:
+                masalah.append(f"hapus pengujian baru {pengujian_id}: {er}")
+        if boleh_pulihkan and not masalah:
+            for uid, snapshot in master_diperbarui.items():
+                try:
+                    supabase.table("uttp").update(snapshot).eq("id", uid).execute()
+                except Exception as er:
+                    masalah.append(f"pulihkan master {uid}: {er}")
+            for uid in master_baru:
+                try:
+                    supabase.table("uttp").delete().eq("id", uid).execute()
+                except Exception as er:
+                    masalah.append(f"hapus master baru {uid}: {er}")
+        if edit_id is not None and lock_dicoba and boleh_pulihkan and not masalah:
+            try:
+                # Pulihkan header terakhir, setelah seluruh relasi/master pulih.
+                old_payload = {k: sumber.get(k) for k in (
+                    "perusahaan_id", "uttp_id", "tanggal_pengujian", "tanggal_sertifikat",
+                    "jenis_pengujian", "hasil", "nomor_order", "nomor_sertifikat",
+                    "penera_1", "penera_2", "berlaku_sampai", "data_pengujian",
+                )}
+                restored = _filter_revision_ma_uttp(
+                    supabase.table("pengujian").update(old_payload).eq("id", edit_id),
+                    revision,
+                ).execute()
+                if not restored.data:
+                    raise RuntimeError("Header lama tidak berhasil dipulihkan.")
+            except Exception as er:
+                masalah.append(f"header pengujian {edit_id}: {er}")
+        if masalah:
+            raise RuntimeError(f"{exc}. Pemulihan belum lengkap; periksa Supabase: " + "; ".join(masalah)) from exc
+        raise
+
+
 def ambil_riwayat_uttp_umum():
     supabase = get_supabase_uttp()
 
@@ -3164,6 +3637,24 @@ def ambil_riwayat_uttp_umum():
                 "data_cerapan": cerapan_riwayat,
 
             })
+            if detail_header.get("subjenis_uttp_umum") == "Meter Air":
+                unit = daftar_rincian_uttp[-1]
+                snapshot = data_detail_riwayat.get("identitas_meter_air") or {}
+                if isinstance(snapshot, dict):
+                    for k in (
+                        "nama_alat", "merek", "model_tipe", "nomor_seri",
+                        "nomor_alat", "kapasitas", "diameter", "kelas",
+                    ):
+                        if k in snapshot:
+                            unit[k] = str(snapshot[k] or "")
+                unit.update({
+                    "nama_alat": "Meter Air",
+                    "satuan": "m³/h",
+                    "diameter": str(unit.get("diameter") or data_detail_riwayat.get("diameter") or ""),
+                    "satuan_diameter": "mm",
+                    "sample_cerapan": bool(data_detail_riwayat.get("sample_cerapan") or cerapan_riwayat),
+                    "hasil_cerapan": data_detail_riwayat.get("hasil_cerapan") or "BELUM DIUJI",
+                })
 
         # =================================================
         # GABUNGKAN HEADER + MASTER
@@ -3197,6 +3688,15 @@ def ambil_riwayat_uttp_umum():
         ] = len(
             daftar_rincian_uttp
         )
+
+        if detail_header.get("subjenis_uttp_umum") == "Meter Air":
+            # Nama/alamat saat pengujian tidak ikut berubah apabila master
+            # perusahaan diperbarui sesudah kegiatan ini.
+            sumber = header.get("data_pengujian") or {}
+            detail_header["_jumlah_alat_header_ma"] = sumber.get("jumlah_alat")
+            for field in ("pemilik", "alamat"):
+                if sumber.get(field):
+                    detail_header[field] = sumber[field]
 
         kegiatan = dict(
             header
@@ -4375,6 +4875,15 @@ def kembali_ke_input_uttp():
     # =====================================================
     # MODE INPUT
     # =====================================================
+    if saved.get("nama_alat") == "Meter Air":
+        st.session_state.pop("uttp_ma_removed_indices", None)
+        st.session_state["uttp_nama_alat"] = "Meter Air"
+        st.session_state["uttp_ma_bus"] = saved.get("bejana_volume_nominal", "100 L")
+        st.session_state["uttp_tampilkan_nomor_alat"] = bool(saved.get("tampilkan_nomor_alat"))
+        for index, item in enumerate(daftar_rincian):
+            for field in ("merek", "model_tipe", "nomor_seri", "nomor_alat", "kapasitas", "diameter", "kelas"):
+                st.session_state[f"uttp_ma_rincian_{field}_{index}"] = str(item.get(field) or "")
+
     st.session_state[
         "uttp_mode"
     ] = "📝 Input Data Pengujian"
@@ -4508,6 +5017,19 @@ def validasi_data_uttp(
                 f"Rincian {index}: kapasitas belum diisi."
             )
 
+        if nama_alat == "Meter Air":
+            for field, label in (("kapasitas", "kapasitas"), ("diameter", "diameter")):
+                nilai = angka_numeric_uttp(item.get(field))
+                if nilai is None or not math.isfinite(nilai) or nilai <= 0:
+                    errors.append(f"Rincian {index}: {label} harus berupa angka positif.")
+            if not kelas:
+                errors.append(f"Rincian {index}: kelas Meter Air belum diisi.")
+            if len(alat_standar or []) != 1 or alat_standar[0] not in [
+                f"Bejana Ukur Standar {v}" for v in BEJANA_PRESET_UTTP
+            ]:
+                errors.append(f"Rincian {index}: pilih BUS 100 L atau 5000 L.")
+            continue
+
         tanpa_daya_baca = bool(
             item.get(
                 "tanpa_daya_baca",
@@ -4542,6 +5064,10 @@ def gunakan_data_lama_untuk_edit_uttp(
         )
         or {}
     )
+    if detail.get("subjenis_uttp_umum") == "Meter Air":
+        _muat_form_meter_air_uttp(pengujian, baru=False)
+        return
+
 
     pengujian_id = (
         pengujian.get(
@@ -4829,6 +5355,10 @@ def gunakan_riwayat_untuk_pengujian_baru_uttp(
         )
         or {}
     )
+    if detail.get("subjenis_uttp_umum") == "Meter Air":
+        _muat_form_meter_air_uttp(pengujian, baru=True)
+        return
+
 
     daftar_rincian = (
         detail.get(
@@ -5132,6 +5662,939 @@ def gunakan_riwayat_untuk_pengujian_baru_uttp(
         st.session_state[_kunci] = rapikan_teks_angka_uttp(
             st.session_state[_kunci]
         )
+
+DEFAULT_BKD_METER_AIR_UTTP = (4.0, 4.0, 10.0)
+
+
+def _angka_cerapan_ma(value):
+    value = angka_numeric_uttp(value)
+    return value if value is not None and math.isfinite(value) else None
+
+
+def hitung_cerapan_meter_air_uttp(raw_tests, bejana_sb):
+    """Hitung tiga pengujian dengan rumus modul Meter Air yang sudah ada."""
+    sb = _angka_cerapan_ma(bejana_sb)
+    if sb is None:
+        raise ValueError("Kesalahan penunjukan BUS (SB) tidak valid.")
+
+    hasil_pengujian = []
+    for i in range(3):
+        raw = raw_tests[i] if i < len(raw_tests) else {}
+        values = {
+            key: _angka_cerapan_ma(raw.get(key))
+            for key in (
+                "kecepatan_alir", "vb2", "pembacaan_akhir_meter", "vm1",
+                "suhu", "tekanan", "bkd", "ketidaktetapan", "kepekaan",
+            )
+        }
+        vb1 = 0.0
+        vb = values["vb2"] - vb1 if values["vb2"] is not None else None
+        akhir = values["pembacaan_akhir_meter"]
+        awal = values["vm1"]
+        vm2 = akhir - sb if akhir is not None else None
+        vm = vm2 - awal if vm2 is not None and awal is not None else None
+        error = (vm - vb) / vb * 100 if vm is not None and vb is not None and vb > 0 else None
+        if error is not None and not math.isfinite(error):
+            error = None
+
+        # Pembacaan kosong tidak disamakan dengan nol. Meter yang berhenti
+        # (pembacaan awal = akhir) tetap dapat menghasilkan TIDAK SAH.
+        wajib = ("kecepatan_alir", "vb2", "pembacaan_akhir_meter", "vm1", "suhu", "tekanan", "bkd")
+        lengkap = (
+            all(values[key] is not None for key in wajib)
+            and values["kecepatan_alir"] > 0
+            and vb is not None and vb > 0
+            and awal >= 0 and akhir >= awal
+            and values["tekanan"] >= 0
+            and values["bkd"] >= 0
+            and error is not None
+        )
+
+        if not lengkap:
+            hasil = "BELUM DIUJI"
+        elif abs(error) <= values["bkd"]:
+            hasil = "SAH"
+        else:
+            hasil = "TIDAK SAH"
+
+        hasil_pengujian.append({
+            "no": i + 1,
+            **values,
+            "vb1": vb1,
+            "vb": vb,
+            "vm2": vm2,
+            "vm": vm,
+            "kesalahan_meter_air": error,
+            "hasil": hasil,
+        })
+
+    if any(item["hasil"] == "BELUM DIUJI" for item in hasil_pengujian):
+        hasil_akhir = "BELUM LENGKAP"
+    elif any(item["hasil"] == "TIDAK SAH" for item in hasil_pengujian):
+        hasil_akhir = "BATAL"
+    else:
+        hasil_akhir = "SAH"
+
+    return {
+        "hasil_pengujian": hasil_pengujian,
+        "hasil_akhir": hasil_akhir,
+        "hasil": hasil_akhir,
+    }
+
+
+def _bejana_cerapan_ma_uttp(data):
+    volume = data.get("bejana_volume_nominal")
+    if volume not in BEJANA_PRESET_UTTP:
+        raise ValueError("Pilih BUS 100 L atau 5000 L di Input Data Pengujian.")
+    preset = data.get("bejana_preset")
+    if not isinstance(preset, dict) or preset.get("volume_nominal") != volume:
+        preset = BEJANA_PRESET_UTTP[volume]
+    if _angka_cerapan_ma(preset.get("sb")) is None:
+        raise ValueError("Nilai SB bejana ukur tidak valid.")
+    return dict(preset)
+
+
+def _konteks_cerapan_ma_uttp(data, rincian):
+    # Cerapan harus ditinjau ulang jika alat, BUS, atau tanggal pengujian berubah.
+    return {
+        "tanggal_pengujian": str(data.get("tanggal_pengujian") or ""),
+        "jenis_pengujian": str(data.get("jenis_pengujian") or ""),
+        "bejana": _bejana_cerapan_ma_uttp(data),
+        "alat": {
+            key: str(rincian.get(key) or "").strip()
+            for key in (
+                "nama_alat", "merek", "model_tipe", "nomor_seri", "nomor_alat",
+                "kapasitas", "diameter", "kelas",
+            )
+        },
+    }
+
+
+def _status_cerapan_ma_uttp(data, rincian):
+    cerapan = rincian.get("data_cerapan") or {}
+    if not cerapan:
+        return "BELUM DIUJI"
+    if cerapan.get("konteks_cerapan") != _konteks_cerapan_ma_uttp(data, rincian):
+        return "PERLU DITINJAU"
+    if cerapan.get("hasil_akhir") in ("SAH", "BATAL"):
+        hasil = hitung_cerapan_meter_air_uttp(
+            cerapan.get("hasil_pengujian") or [], _bejana_cerapan_ma_uttp(data)["sb"]
+        )
+        return hasil["hasil_akhir"]
+    return "BELUM LENGKAP"
+
+
+def _label_unit_ma_uttp(index, rincian, tampilkan_nomor_alat=False):
+    label = (
+        f"{index + 1}. Meter Air - {rincian.get('merek', '-')}"
+        f" - {rincian.get('nomor_seri', '-')}"
+    )
+    if tampilkan_nomor_alat and rincian.get("nomor_alat"):
+        label += f" | No. Alat: {rincian['nomor_alat']}"
+    return label
+
+
+def render_input_cerapan_meter_air_uttp(index, rincian, data, preset):
+    cerapan_lama = rincian.get("data_cerapan") or {}
+    saved_tests = cerapan_lama.get("hasil_pengujian") or []
+    raw = [{}, {}, {}]
+    widths = [2.8, 0.85, 1.35, 1.35, 1.35]
+    prefix = f"uttp_ma_cerapan_unit_{index}_"
+
+    header = st.columns(widths)
+    for col, label in zip(header, ("URAIAN", "SATUAN", "UJI 1", "UJI 2", "UJI 3")):
+        col.markdown(f"**{label}**")
+
+    def input_row(label, satuan, field, defaults, step=0.01, fmt="%.3f", min_value=None):
+        row = st.columns(widths)
+        row[0].write(label)
+        row[1].write(satuan)
+        for i in range(3):
+            item = saved_tests[i] if i < len(saved_tests) else {}
+            default = _angka_cerapan_ma(item.get(field, defaults[i]))
+            if min_value is not None and default is not None and default < min_value:
+                default = None
+            with row[i + 2]:
+                raw[i][field] = st.number_input(
+                    f"{label} Uji {i + 1}",
+                    value=default,
+                    min_value=min_value,
+                    step=step,
+                    format=fmt,
+                    key=f"{prefix}{field}_{i}",
+                    label_visibility="collapsed",
+                    placeholder="Isi",
+                )
+
+    def output_row(label, satuan, values, decimals=3):
+        row = st.columns(widths)
+        row[0].write(label)
+        row[1].write(satuan)
+        for i, number in enumerate(values):
+            row[i + 2].write("—" if number is None else f"{number:.{decimals}f}")
+
+    input_row("Kecepatan Alir", "L/h", "kecepatan_alir", [None]*3, 1.0, "%.1f", 0.0)
+    st.markdown("**Bejana Ukur**")
+    input_row("1. Pembacaan Akhir (Vb2)", "L", "vb2", [None]*3, min_value=0.0)
+    output_row("2. Pembacaan Awal (Vb1)", "L", [0.0]*3)
+    output_row("3. Volume Vb = Vb2 - Vb1", "L", [r["vb2"] for r in raw])
+
+    st.markdown("**Meter Air**")
+    input_row("4. Pembacaan Akhir", "L", "pembacaan_akhir_meter", [None]*3, min_value=0.0)
+    sb = float(preset["sb"])
+    vm2 = [r["pembacaan_akhir_meter"] - sb if r["pembacaan_akhir_meter"] is not None else None for r in raw]
+    output_row("5. Vm2 = Pembacaan Akhir - SB", "L", vm2)
+    input_row("6. Pembacaan Awal (Vm1)", "L", "vm1", [None]*3, min_value=0.0)
+    vm = [vm2[i] - raw[i]["vm1"] if vm2[i] is not None and raw[i]["vm1"] is not None else None for i in range(3)]
+    output_row("7. Volume Vm = Vm2 - Vm1", "L", vm)
+    input_row("8. Suhu (Tm)", "°C", "suhu", [25.0]*3, 0.1, "%.1f")
+    input_row("9. Tekanan (Pm)", "kPa (kg/cm²)", "tekanan", [2.0]*3, 0.01, "%.2f", 0.0)
+
+    kesalahan = [
+        (vm[i] - raw[i]["vb2"]) / raw[i]["vb2"] * 100
+        if vm[i] is not None and raw[i]["vb2"] is not None and raw[i]["vb2"] > 0
+        else None
+        for i in range(3)
+    ]
+    output_row("10. Kesalahan Meter Air", "%", kesalahan)
+    input_row("11. BKD", "%", "bkd", DEFAULT_BKD_METER_AIR_UTTP, 0.1, "%.2f", 0.0)
+    input_row("12. Ketidaktetapan", "%", "ketidaktetapan", [0.0]*3)
+    if _angka_cerapan_ma(rincian.get("diameter")) == 15:
+        input_row("13. Kepekaan (khusus DN = 15 mm)", "L/min", "kepekaan", [0.0]*3, min_value=0.0)
+    else:
+        output_row("13. Kepekaan (khusus DN = 15 mm)", "L/min", [None]*3)
+
+    cerapan = hitung_cerapan_meter_air_uttp(raw, sb)
+    cerapan["konteks_cerapan"] = _konteks_cerapan_ma_uttp(data, rincian)
+    cerapan["jenis_cairan"] = "Air"
+    cerapan["bejana_volume_nominal"] = preset["volume_nominal"]
+    row = st.columns(widths)
+    row[0].markdown("**Hasil Pengujian**")
+    for i, item in enumerate(cerapan["hasil_pengujian"]):
+        row[i + 2].write(item["hasil"])
+    status = cerapan["hasil_akhir"]
+    if status == "SAH":
+        st.success("Keterangan: SAH")
+    elif status == "BATAL":
+        st.error("Keterangan: BATAL")
+    else:
+        st.info("Keterangan: BELUM LENGKAP. Isi kecepatan alir, volume BUS, pembacaan awal dan akhir meter, suhu, tekanan, serta BKD untuk ketiga pengujian.")
+    return cerapan
+
+
+def render_halaman_cerapan_meter_air_uttp(data):
+    rincian = list(data.get("daftar_rincian_uttp") or [])
+    if not rincian:
+        st.info("Simpan daftar rincian Meter Air terlebih dahulu.")
+        return
+
+    try:
+        preset = _bejana_cerapan_ma_uttp(data)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    st.subheader("Parameter Pengujian")
+    kiri, kanan = st.columns(2)
+    with kiri:
+        st.write(f"Lokasi pengujian: {data.get('lokasi_pengujian', '-')}")
+        st.write("Jenis cairan: Air")
+    with kanan:
+        st.write(f"Bejana Ukur Standar {preset['volume_nominal']}")
+        st.caption(f"{preset['merek']} | {preset['tipe_no_seri']} | SB: {preset['sb']} L")
+
+    tampilkan_nomor = bool(data.get("tampilkan_nomor_alat"))
+    labels = {
+        i: _label_unit_ma_uttp(i, item, tampilkan_nomor)
+        for i, item in enumerate(rincian)
+    }
+    st.markdown("---")
+    selected = st.multiselect(
+        "Pilih alat yang dicerapkan (sample)",
+        list(labels),
+        default=[i for i, item in enumerate(rincian) if item.get("data_cerapan")],
+        format_func=lambda i: labels[i],
+        key="uttp_ma_cerapan_pilih_sampel",
+    )
+    if not selected:
+        st.info("Pilih satu atau lebih Meter Air untuk mengisi cerapan.")
+        return
+
+    hasil_baru = {}
+    for i in selected:
+        item = rincian[i]
+        st.markdown("---")
+        st.subheader(f"Alat {i + 1}: Meter Air")
+        st.caption(
+            f"Merek: {item.get('merek', '-')} | "
+            f"Model: {item.get('model_tipe', '-')} | "
+            f"No. Seri: {item.get('nomor_seri', '-')} | "
+            f"Kapasitas: {item.get('kapasitas', '-')} m³/h | "
+            f"Diameter: {item.get('diameter', '-')} mm | Kelas: {item.get('kelas', '-')}"
+            + (f" | No. Alat: {item['nomor_alat']}"
+               if tampilkan_nomor and item.get("nomor_alat") else "")
+        )
+        if _status_cerapan_ma_uttp(data, item) == "PERLU DITINJAU":
+            st.warning("Identitas alat, jenis/tanggal pengujian atau BUS berubah. Tinjau pembacaan yang tersimpan dan simpan ulang cerapan.")
+        hasil_baru[i] = render_input_cerapan_meter_air_uttp(i, item, data, preset)
+
+    if st.button("💾 Simpan Data Cerapan", type="primary", use_container_width=True, key="uttp_ma_cerapan_simpan"):
+        # Hanya unit yang dipilih diperbarui. Cerapan unit lain dipertahankan.
+        from uuid import uuid4
+        for i, isi in hasil_baru.items():
+            rincian[i]["sample_cerapan"] = True
+            isi["id_cerapan_uttp"] = uuid4().hex
+            rincian[i]["data_cerapan"] = isi
+        data["daftar_rincian_uttp"] = rincian
+        st.session_state.uttp_saved_data = data
+        st.session_state["uttp_ma_pdf_files"] = {}
+        st.session_state.pop("uttp_ma_draf_skhp", None)
+        st.session_state.pop("uttp_ma_pilih_pdf_cerapan", None)
+        _tandai_perubahan_meter_air_uttp()
+        belum = sum(isi["hasil_akhir"] == "BELUM LENGKAP" for isi in hasil_baru.values())
+        if belum:
+            st.warning(f"Cerapan {len(hasil_baru)} unit disimpan di sesi. {belum} unit masih belum lengkap.")
+        else:
+            st.success("Data cerapan tersimpan. Buka Preview & Generate Data untuk membuat PDF.")
+
+
+def berlaku_sampai_meter_air_uttp(tanggal_pengujian):
+    tanggal = parse_tanggal_uttp(tanggal_pengujian)
+    try:
+        return tanggal.replace(year=tanggal.year + 5).isoformat()
+    except ValueError:
+        return tanggal.replace(year=tanggal.year + 5, month=2, day=28).isoformat()
+
+
+def rakit_data_cerapan_meter_air_uttp(data, rincian):
+    status = _status_cerapan_ma_uttp(data, rincian)
+    if status not in ("SAH", "BATAL"):
+        raise ValueError("Cerapan belum lengkap atau perlu ditinjau ulang.")
+    preset = _bejana_cerapan_ma_uttp(data)
+    cerapan = hitung_cerapan_meter_air_uttp(rincian["data_cerapan"]["hasil_pengujian"], preset["sb"])
+    tipe, _, nomor_seri_bus = preset["tipe_no_seri"].partition("/")
+    return {
+        **data,
+        **{k: rincian.get(k, "") for k in (
+            "nama_alat", "merek", "model_tipe", "nomor_seri", "nomor_alat",
+            "kapasitas", "diameter", "kelas",
+        )},
+        **cerapan,
+        # Penanda untuk opsi tambahan pada generator Meter Air bersama.
+        "asal_modul": "uttp",
+        "jenis_cairan": "Air",
+        "masa_berlaku": berlaku_sampai_meter_air_uttp(data["tanggal_pengujian"]),
+        "bejana_merek": preset["merek"],
+        "bejana_tipe": tipe.strip(),
+        "bejana_nomor_seri": nomor_seri_bus.strip(),
+        "bejana_tipe_no_seri": preset["tipe_no_seri"],
+        "bejana_volume_nominal": preset["volume_nominal"],
+        "bejana_koefisien_muai": preset["koefisien_muai"],
+        "bejana_sb": preset["sb"],
+        "bejana_waktu_tetesan": preset["waktu_tetesan"],
+        "nama_penera": data.get("penera_1", ""),
+    }
+
+
+def render_generate_cerapan_meter_air_uttp(data):
+    st.subheader("📝 Cerapan Meter Air")
+    rincian = list(data.get("daftar_rincian_uttp") or [])
+    if not rincian:
+        st.info("Belum ada daftar unit.")
+        return
+    try:
+        statuses = {i: _status_cerapan_ma_uttp(data, item) for i, item in enumerate(rincian)}
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    labels = {
+        i: _label_unit_ma_uttp(i, item, data.get("tampilkan_nomor_alat", False))
+        for i, item in enumerate(rincian)
+    }
+    siap = [i for i in labels if statuses[i] in ("SAH", "BATAL")]
+    if not siap:
+        st.info("Isi dan simpan tiga pengujian unit sampel di menu Cerapan sebelum membuat PDF.")
+        return
+
+    pilihan = st.multiselect(
+        "Pilih alat yang akan dicetak",
+        options=siap, default=siap, format_func=lambda i: labels[i],
+        key="uttp_ma_pilih_pdf_cerapan",
+    )
+    if st.button("🖨️ Buat Cerapan", type="primary", use_container_width=True,
+                 disabled=not pilihan, key="uttp_ma_buat_cerapan"):
+        # Gunakan generator bersama yang juga dipakai modul Meter Air.
+        try:
+            from modules.meter_air.cerapan_meter_air_generator import generate_cerapan_meter_air_pdf
+            from tempfile import TemporaryDirectory
+        except ImportError as exc:
+            st.error(f"Generator cerapan Meter Air tidak dapat dimuat: {exc}. Periksa modules/meter_air/cerapan_meter_air_generator.py.")
+            return
+        files = dict(st.session_state.get("uttp_ma_pdf_files") or {})
+        with TemporaryDirectory(prefix="uttp_cerapan_ma_") as folder:
+            for i in pilihan:
+                files.pop(i, None)
+                try:
+                    payload = rakit_data_cerapan_meter_air_uttp(data, rincian[i])
+                    nama_dasar = Path(format_nama_file_uttp(data, "CERAPAN_METER_AIR")).stem
+                    order = bersihkan_nama_file_uttp(data.get("nomor_order")) or "ORDER"
+                    filename = f"{nama_dasar}_{order}_Alat{i + 1}.pdf"
+                    path = Path(folder) / filename
+                    generate_cerapan_meter_air_pdf(payload, str(path))
+                    files[i] = {"filename": filename, "pdf": path.read_bytes()}
+                except Exception as exc:
+                    st.error(f"Gagal membuat cerapan unit {i + 1}: {exc}")
+        st.session_state["uttp_ma_pdf_files"] = files
+        if any(i in files for i in pilihan):
+            st.success("Cerapan yang berhasil dibuat dapat diunduh di bawah.")
+
+    files = st.session_state.get("uttp_ma_pdf_files") or {}
+    for i in pilihan:
+        item = files.get(i)
+        if item and statuses[i] in ("SAH", "BATAL"):
+            st.download_button(
+                f"⬇️ Download Cerapan {i + 1}",
+                data=item["pdf"], file_name=item["filename"], mime="application/pdf",
+                use_container_width=True, key=f"uttp_ma_download_cerapan_{i}",
+            )
+
+
+
+def render_form_peminjaman_meter_air_uttp(data):
+    """Form pinjam standar dan CTT, independen dari penerbitan SKHP."""
+    import json
+    from tempfile import TemporaryDirectory
+
+    st.markdown("---")
+    st.subheader("📄 Formulir Peminjaman")
+    try:
+        preset = _bejana_cerapan_ma_uttp(data)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    # Teruskan data ke format generator yang sudah dipakai modul lain.
+    # Nama alat ditulis BUS agar muat pada kolom jenis alat standar.
+    # Pisahkan jenis (Basah) dari nomor seri, tanpa membuang nomor/tahun.
+    nomor_seri_bus = str(preset.get("tipe_no_seri") or "").strip()
+    if nomor_seri_bus.lower().startswith("basah /"):
+        nomor_seri_bus = nomor_seri_bus.split("/", 1)[1].strip()
+    daftar_alat = [{
+        "jenis_alat": f"BUS {preset['volume_nominal']}",
+        "nomor_seri": nomor_seri_bus,
+        "jumlah": "1 Buah",
+        "jumlah_angka": 1,
+        "lama_peminjaman": "1 Hari",
+    }]
+    payload = {
+        **data,
+        "nama_penera": str(data.get("penera_1") or "").strip(),
+        "nip_penera": str(data.get("nip_penera_1") or "").strip(),
+        "golongan_penera": str(data.get("golongan_penera_1") or "").strip(),
+        "keterangan": str(data.get("jenis_pengujian") or "Tera Ulang").strip(),
+        "daftar_alat_standar_peminjaman": daftar_alat,
+    }
+
+    # Simpan bytes dalam sesi agar kedua tombol unduh tetap tersedia pada
+    # rerun, dan tidak memakai file kegiatan lain yang kebetulan bernama sama.
+    key_files = "uttp_ma_form_peminjaman_files_v2"
+    signature = json.dumps({
+        k: payload.get(k) for k in (
+            "pemilik", "alamat", "nama_alat", "nomor_order", "nomor_sertifikat",
+            "tanggal_pengujian", "lokasi", "lokasi_pengujian", "nama_penera",
+            "nip_penera", "golongan_penera", "keterangan",
+            "daftar_alat_standar_peminjaman", "penanggung_jawab_standar_nama",
+            "penanggung_jawab_standar_nip", "penanggung_jawab_ctt_nama",
+            "penanggung_jawab_ctt_nip",
+        )
+    }, sort_keys=True, ensure_ascii=False, default=str)
+    saved = st.session_state.get(key_files) or {}
+    files = dict(saved.get("files") or {}) if saved.get("signature") == signature else {}
+    st.session_state[key_files] = {"signature": signature, "files": files}
+    col_standar, col_ctt = st.columns(2)
+
+    for kolom, jenis, judul, dokumen in (
+        (col_standar, "standar", "⚖️ Generate Form Peminjaman Alat Standar", "FORM_PEMINJAMAN_ALAT_STANDAR"),
+        (col_ctt, "ctt", "🔏 Generate Form Peminjaman CTT", "FORM_PEMINJAMAN_CTT"),
+    ):
+        with kolom:
+            if st.button(judul, key=f"uttp_ma_generate_form_{jenis}", use_container_width=True):
+                files.pop(jenis, None)
+                try:
+                    nama = Path(format_nama_file_uttp(data, dokumen)).stem
+                    order = bersihkan_nama_file_uttp(data.get("nomor_order")) or "ORDER"
+                    filename = f"{nama}_Meter_Air_{order}.pdf"
+                    with TemporaryDirectory(prefix="uttp_ma_form_") as folder:
+                        path = Path(folder) / filename
+                        if jenis == "standar":
+                            from modules.meter_air.form_peminjaman_standar_meter_air_generator import (
+                                generate_form_peminjaman_standar_meter_air_pdf,
+                            )
+                            generate_form_peminjaman_standar_meter_air_pdf(
+                                payload, str(path), nomor_surat_perintah="", daftar_alat=daftar_alat
+                            )
+                        else:
+                            # Gunakan CTT Meter Air mandiri yang sudah ada.
+                            from modules.meter_air.form_peminjaman_ctt_meter_air_generator import (
+                                generate_form_peminjaman_ctt_meter_air_pdf,
+                            )
+                            generate_form_peminjaman_ctt_meter_air_pdf(payload, str(path))
+                        pdf = path.read_bytes()
+                        if not pdf.startswith(b"%PDF") or not pdf.rstrip().endswith(b"%%EOF"):
+                            raise RuntimeError("Generator tidak menghasilkan PDF yang lengkap.")
+                    files[jenis] = {"filename": filename, "pdf": pdf}
+                    st.success("Form peminjaman berhasil dibuat.")
+                except Exception as exc:
+                    st.error(f"Gagal membuat form peminjaman {jenis}: {exc}")
+
+            item = files.get(jenis)
+            if item:
+                label = "⬇️ Download Form Alat Standar" if jenis == "standar" else "⬇️ Download Form CTT"
+                st.download_button(label, data=item["pdf"], file_name=item["filename"],
+                    mime="application/pdf", use_container_width=True, key=f"uttp_ma_download_form_{jenis}")
+            else:
+                st.caption("Form belum dibuat.")
+
+    st.session_state[key_files] = {"signature": signature, "files": files}
+
+
+def _validasi_simpan_meter_air_uttp(data):
+    """Validasi sebelum satu pun operasi tulis Supabase dilakukan."""
+    import json
+
+    rincian = data.get("daftar_rincian_uttp") or []
+    if data.get("nama_alat") != "Meter Air" or data.get("jenis_layanan") != "UTTP Umum":
+        raise ValueError("Meter Air hanya untuk jenis layanan UTTP Umum.")
+    if not isinstance(rincian, list) or not rincian or any(
+        not isinstance(item, dict) or item.get("nama_alat") != "Meter Air"
+        for item in rincian
+    ):
+        raise ValueError("Daftar rincian harus berisi Meter Air saja.")
+    if int(data.get("jumlah_alat") or 0) != len(rincian):
+        raise ValueError("Jumlah alat tidak sesuai dengan daftar rincian.")
+    if any(item.get("_uttp_id") is not None for item in rincian) and not data.get("_ma_sumber_pengujian_id"):
+        raise ValueError("Master alat lama harus berasal dari Riwayat UTTP.")
+    errors = validasi_data_uttp(
+        data.get("pemilik") or "", data.get("alamat") or "", rincian,
+        data.get("alat_standar") or [], data.get("penera_1") or "",
+        int(data.get("jumlah_penera") or 1), data.get("penera_2") or "",
+    )
+    if errors:
+        raise ValueError("; ".join(errors))
+    preset = _bejana_cerapan_ma_uttp(data)
+    if data.get("alat_standar") != [f"Bejana Ukur Standar {preset['volume_nominal']}"]:
+        raise ValueError("Pilihan BUS tidak sesuai dengan standar pengujian.")
+    if data.get("jenis_pengujian") not in ("Tera", "Tera Ulang"):
+        raise ValueError("Jenis pengujian belum valid.")
+    if not _uttp_nomor_order_siap_pakai(str(data.get("nomor_order") or "").strip()):
+        raise ValueError("Nomor order belum valid. Isi nomor yang sebenarnya, bukan 0000.")
+    nomor = str(data.get("nomor_sertifikat") or "").strip()
+    if not nomor or nomor.startswith("500.2.3.15/0000/"):
+        raise ValueError("Nomor sertifikat belum valid. Isi nomor yang sebenarnya, bukan 0000.")
+    for key in ("tanggal_pengujian", "tanggal_sertifikat"):
+        try:
+            date.fromisoformat(str(data.get(key) or ""))
+        except ValueError as exc:
+            raise ValueError(f"{key.replace('_', ' ').capitalize()} belum valid.") from exc
+
+    sampel = [(i, _status_cerapan_ma_uttp(data, item))
+              for i, item in enumerate(rincian)
+              if item.get("data_cerapan") or item.get("sample_cerapan")]
+    if not sampel:
+        raise ValueError("Simpan cerapan minimal satu unit sampel terlebih dahulu.")
+    bermasalah = [(i, hasil) for i, hasil in sampel if hasil != "SAH"]
+    if bermasalah:
+        raise ValueError("Periksa cerapan: " + "; ".join(
+            f"Unit {i + 1}: {hasil}" for i, hasil in bermasalah
+        ))
+    # Cegah payload NaN / Infinity atau tipe yang bukan JSON sebelum menulis.
+    json.dumps(data, allow_nan=False, ensure_ascii=False)
+    return len(sampel)
+
+
+def _data_meter_air_uttp_dari_riwayat(pengujian):
+    """Bangun form/sertifikat dari snapshot pengujian, bukan master terkini."""
+    import copy
+    detail = pengujian.get("data_pengujian") or {}
+    if detail.get("subjenis_uttp_umum") != "Meter Air" or pengujian.get("id") is None:
+        raise ValueError("Riwayat bukan pengujian Meter Air UTTP Umum.")
+    if str(detail.get("status_skhp_uttp_meter_air", "")).startswith("DIPROSES"):
+        raise ValueError("Pengujian sedang diproses atau perlu diperiksa di Supabase.")
+    rincian = copy.deepcopy(detail.get("daftar_rincian_uttp") or [])
+    if not rincian or len(rincian) != int(detail.get("_jumlah_alat_header_ma") or detail.get("jumlah_alat") or 0):
+        raise ValueError("Daftar alat pada riwayat belum lengkap.")
+    volume = detail.get("bejana_volume_nominal")
+    if volume not in BEJANA_PRESET_UTTP:
+        raise ValueError("Pilihan BUS pada riwayat tidak valid.")
+    penera2 = str(pengujian.get("penera_2") or "").strip()
+    data = {
+        "_edit_pengujian_id": pengujian["id"],
+        "_ma_sumber_pengujian_id": pengujian["id"],
+        "_ma_revision": detail.get("revision_meter_air_uttp"),
+        "nama_alat": "Meter Air", "jenis_layanan": "UTTP Umum",
+        "pemilik": detail.get("pemilik") or "", "alamat": detail.get("alamat") or "",
+        "jumlah_alat": len(rincian),
+        "daftar_alat_uttp": [{"nama_alat": "Meter Air", "jumlah": len(rincian), "keterangan": "Terlampir"}],
+        "daftar_rincian_uttp": rincian,
+        "tampilkan_nomor_alat": bool(detail.get("tampilkan_nomor_alat")),
+        "bejana_volume_nominal": volume,
+        "bejana_preset": copy.deepcopy(detail.get("bejana_preset") or BEJANA_PRESET_UTTP[volume]),
+        "alat_standar": copy.deepcopy(detail.get("alat_standar") or [f"Bejana Ukur Standar {volume}"]),
+        "daftar_alat_standar_peminjaman": copy.deepcopy(detail.get("daftar_alat_standar_peminjaman") or []),
+        "lokasi_pengujian": detail.get("lokasi_pengujian") or "Perusahaan",
+        "lokasi": detail.get("lokasi") or "",
+        "metode": detail.get("metode") or "",
+        "jenis_pengujian": pengujian.get("jenis_pengujian") or "Tera Ulang",
+        "tanggal_pengujian": pengujian.get("tanggal_pengujian"),
+        "tanggal_sertifikat": pengujian.get("tanggal_sertifikat"),
+        "nomor_order": pengujian.get("nomor_order") or "",
+        "nomor_sertifikat": pengujian.get("nomor_sertifikat") or "",
+        "jumlah_penera": 2 if penera2 else 1,
+        "penera_1": pengujian.get("penera_1") or "", "penera_2": penera2,
+        "nip_penera_1": detail.get("nip_penera_1") or "", "nip_penera_2": detail.get("nip_penera_2") or "",
+        "golongan_penera_1": detail.get("golongan_penera_1") or "", "golongan_penera_2": detail.get("golongan_penera_2") or "",
+    }
+    if detail.get("standar_telusuran"):
+        data["standar_telusuran"] = detail["standar_telusuran"]
+    for unit in rincian:
+        unit["tanpa_daya_baca"] = True
+        unit["daya_baca"] = ""
+        unit["satuan"] = "m³/h"
+        cerapan = unit.get("data_cerapan") or {}
+        konteks = cerapan.get("konteks_cerapan")
+        if isinstance(konteks, dict) and "jenis_pengujian" not in konteks:
+            # Kompatibilitas data Tahap 4: tambahkan jenis pengujian hanya
+            # jika semua bagian konteks lama cocok dengan snapshot aslinya.
+            expected = _konteks_cerapan_ma_uttp(data, unit)
+            expected.pop("jenis_pengujian", None)
+            if konteks == expected:
+                cerapan["konteks_cerapan"] = dict(konteks, jenis_pengujian=data["jenis_pengujian"])
+    return data
+
+
+def _muat_form_meter_air_uttp(pengujian, *, baru=False):
+    data = _data_meter_air_uttp_dari_riwayat(pengujian)
+    if baru:
+        tanggal = date.today()
+        data.update({
+            "_edit_pengujian_id": None, "_ma_revision": None,
+            "tanggal_pengujian": tanggal.isoformat(),
+            "tanggal_sertifikat": tanggal.isoformat(),
+            "nomor_order": generate_nomor_order(tanggal),
+            "nomor_sertifikat": generate_nomor_sertifikat(tanggal),
+            "jenis_pengujian": "Tera Ulang",
+            "bejana_preset": dict(BEJANA_PRESET_UTTP[data["bejana_volume_nominal"]]),
+        })
+        for unit in data["daftar_rincian_uttp"]:
+            # Pertahankan master ID, kosongkan hasil pengujian dan cerapan lama.
+            unit.pop("cerapan", None)
+            unit["data_cerapan"] = {}
+            unit["sample_cerapan"] = False
+            unit["hasil_cerapan"] = "BELUM DIUJI"
+
+    reset_form_uttp()
+    st.session_state["uttp_saved_data"] = data
+    if not baru:
+        st.session_state["uttp_edit_pengujian_id"] = pengujian["id"]
+    st.session_state["uttp_sudah_disimpan_db"] = False
+    st.session_state["uttp_generated_files"] = {}
+    st.session_state["uttp_last_pengujian_id"] = None
+    st.session_state["uttp_jenis_layanan"] = "UTTP Umum"
+    kembali_ke_input_uttp()
+
+
+def _buat_pdf_skhp_meter_air_uttp(data):
+    """Render PDF ke memori. Pemanggil hanya menampilkan setelah DB terverifikasi."""
+    from tempfile import TemporaryDirectory
+    payload = dict(data)
+    payload.pop("_draft_uttp_meter_air", None)
+    nama = format_nama_file_uttp(data, "SKHP_METER_AIR")
+    nomor = bersihkan_nama_file_uttp(data.get("nomor_sertifikat"))
+    filename = f"{Path(nama).stem}_{nomor}.pdf"
+    with TemporaryDirectory(prefix="uttp_skhp_ma_") as folder:
+        path = Path(folder) / filename
+        generate_sertifikat_uttp_pdf(payload, str(path))
+        pdf = path.read_bytes()
+    if not pdf.startswith(b"%PDF") or not pdf.rstrip().endswith(b"%%EOF"):
+        raise RuntimeError("Generator tidak menghasilkan PDF yang lengkap.")
+    return {"filename": filename, "pdf": pdf}
+
+
+def render_unduh_skhp_riwayat_meter_air_uttp(pengujian):
+    detail = pengujian.get("data_pengujian") or {}
+    if (detail.get("status_skhp_uttp_meter_air") != "TERBIT"
+            or pengujian.get("hasil") != "SAH"
+            or not detail.get("hasil_kegiatan_dikonfirmasi")):
+        return
+    signature = (pengujian.get("id"), detail.get("revision_meter_air_uttp"), pengujian.get("nomor_sertifikat"))
+    key = "uttp_ma_pdf_riwayat"
+    cached = st.session_state.get(key) or {}
+    if cached.get("signature") != signature:
+        st.session_state.pop(key, None)
+    if st.button("📄 Buat Ulang PDF SKHP", key=f"uttp_ma_buat_ulang_{pengujian['id']}",
+                 use_container_width=True):
+        st.session_state.pop(key, None)
+        try:
+            data = _data_meter_air_uttp_dari_riwayat(pengujian)
+            _validasi_simpan_meter_air_uttp(data)
+            if pengujian.get("berlaku_sampai") != berlaku_sampai_meter_air_uttp(data["tanggal_pengujian"]):
+                raise ValueError("Masa berlaku pada riwayat tidak cocok, periksa data dahulu.")
+            st.session_state[key] = {**_buat_pdf_skhp_meter_air_uttp(data), "signature": signature}
+        except Exception as exc:
+            st.error(f"Gagal membuat ulang SKHP: {exc}")
+    cached = st.session_state.get(key) or {}
+    if cached.get("signature") == signature:
+        st.download_button("⬇️ Download Sertifikat", data=cached["pdf"],
+                           file_name=cached["filename"], mime="application/pdf",
+                           key=f"uttp_ma_unduh_ulang_{pengujian['id']}", use_container_width=True)
+
+
+def _tandai_perubahan_meter_air_uttp():
+    """Data berubah di sesi; tidak ada operasi tulis Supabase di sini."""
+    st.session_state["uttp_sudah_disimpan_db"] = False
+    st.session_state["uttp_last_pengujian_id"] = None
+    st.session_state.pop("uttp_ma_skhp_resmi", None)
+    # ID edit, sumber, revision dan ID master jangan direset di sini.
+
+
+def _catat_hasil_simpan_meter_air_uttp(data, hasil, pdf):
+    """Setelah INSERT/UPDATE sukses, jadikan pengujian ini target edit berikutnya."""
+    header = hasil["pengujian"][0]
+    pengujian_id = _id_ma_uttp(header["id"], "ID pengujian tersimpan")
+    if pengujian_id is None:
+        raise RuntimeError("ID pengujian dari Supabase belum tersedia.")
+
+    # Jika respons sudah berhasil tetapi data sesi tidak dapat disinkronkan,
+    # jangan sampai percobaan berikutnya INSERT pengujian baru.
+    st.session_state["uttp_ma_pengujian_tersimpan"] = pengujian_id
+    detail = header.get("data_pengujian") or {}
+    revision = detail.get("revision_meter_air_uttp")
+    relasi = sorted(hasil["pengujian_uttp"], key=lambda item: int(item["urutan"]))
+    rincian = data["daftar_rincian_uttp"]
+    if (not revision or detail.get("status_skhp_uttp_meter_air") != "TERBIT"
+            or len(relasi) != len(rincian)
+            or [r["urutan"] for r in relasi] != list(range(1, len(rincian) + 1))):
+        raise RuntimeError("Data telah dikirim ke Supabase tetapi hasilnya belum dapat disinkronkan. Buka Riwayat UTTP.")
+    ids = [_id_ma_uttp(r["uttp_id"], "ID master tersimpan") for r in relasi]
+    if None in ids or len(set(ids)) != len(ids):
+        raise RuntimeError("ID master alat belum konsisten. Buka Riwayat UTTP.")
+
+    # Pertahankan input dan cerapan, sambil menyimpan identitas database
+    # dari hasil yang benar-benar terverifikasi (termasuk master baru).
+    data_baru = dict(data,
+        _edit_pengujian_id=pengujian_id,
+        _ma_sumber_pengujian_id=pengujian_id,
+        _ma_revision=revision,
+        daftar_rincian_uttp=[dict(item, _uttp_id=uid) for item, uid in zip(rincian, ids)],
+    )
+    st.session_state["uttp_saved_data"] = data_baru
+    st.session_state["uttp_edit_pengujian_id"] = pengujian_id
+    st.session_state["uttp_last_pengujian_id"] = pengujian_id
+    st.session_state["uttp_sudah_disimpan_db"] = True
+    st.session_state["uttp_ma_skhp_resmi"] = dict(pdf, pengujian_id=pengujian_id)
+    st.session_state.pop("uttp_cache_data_perusahaan", None)
+    st.session_state.pop("uttp_cache_data_perusahaan_waktu", None)
+    return pengujian_id
+
+
+def render_simpan_meter_air_uttp(data):
+    st.markdown("---")
+    key = "uttp_ma_skhp_resmi"
+    tersimpan = st.session_state.get("uttp_ma_pengujian_tersimpan")
+    sudah_disimpan = bool(st.session_state.get("uttp_sudah_disimpan_db")) and tersimpan is not None
+
+    if sudah_disimpan:
+        # Cegah klik Generate berulang untuk data yang belum diedit.
+        # Menu input dan cerapan tetap dapat dibuka.
+        st.button("✅ Sudah Disimpan ke Database", type="primary",
+                  use_container_width=True, disabled=True, key="uttp_ma_simpan_db")
+    else:
+        try:
+            _validasi_simpan_meter_air_uttp(data)
+        except (TypeError, ValueError) as exc:
+            st.info(str(exc))
+            return
+
+        # Klik Generate Sertifikat adalah satu-satunya pemicu penyimpanan
+        # pengujian resmi ke Supabase.
+        if st.button("🎫 Generate Sertifikat", type="primary", use_container_width=True,
+                     key="uttp_ma_simpan_db"):
+            st.session_state.pop(key, None)
+            try:
+                with st.spinner("Membuat sertifikat dan menyimpan data ke Supabase..."):
+                    # Render privat dahulu; hanya tawarkan PDF resmi setelah
+                    # penyimpanan terverifikasi.
+                    pdf = _buat_pdf_skhp_meter_air_uttp(data)
+                    hasil = simpan_pengujian_uttp_umum_ke_supabase(
+                        data, konfirmasi_meter_air=True, terbitkan_meter_air=True
+                    )
+                    tersimpan = _catat_hasil_simpan_meter_air_uttp(data, hasil, pdf)
+                sudah_disimpan = True
+                if hasil.get("mode") == "edit":
+                    st.success("✅ Pengujian berhasil diperbarui dan sertifikat berhasil dibuat!")
+                else:
+                    st.success("✅ Pengujian berhasil disimpan ke Supabase dan sertifikat berhasil dibuat!")
+                st.balloons()
+            except Exception as exc:
+                st.error(f"Generate SKHP Meter Air gagal: {exc}")
+                st.warning("Periksa Riwayat UTTP dan Supabase, khususnya jika koneksi terputus. "
+                           "Jangan memakai nomor sertifikat baru untuk mengulang penyimpanan yang statusnya belum jelas.")
+
+    if sudah_disimpan:
+        cached = st.session_state.get(key) or {}
+        if cached.get("pengujian_id") == tersimpan:
+            st.download_button("⬇️ Download Sertifikat", data=cached["pdf"],
+                file_name=cached["filename"], mime="application/pdf",
+                use_container_width=True, key="uttp_ma_download_skhp_resmi")
+        else:
+            st.info("Buka Riwayat UTTP untuk membuat ulang PDF sertifikat yang telah tersimpan.")
+        st.markdown("---")
+        st.button("➕ Buat Pengujian Baru", use_container_width=True,
+                  key="uttp_ma_mulai_baru", on_click=reset_form_uttp)
+
+
+def render_generate_draf_sertifikat_meter_air_uttp(data):
+    """Pratinjau format SKHP Meter Air; tidak menyimpan ke Supabase."""
+    from tempfile import TemporaryDirectory
+    import json
+
+    st.markdown("---")
+    st.subheader("🎫 Draf Sertifikat Meter Air")
+    rincian = data.get("daftar_rincian_uttp") or []
+    key_pdf = "uttp_ma_draf_skhp"
+
+    # Pastikan PDF lama tidak ditawarkan setelah data berubah.
+    signature = json.dumps(data, sort_keys=True, ensure_ascii=False, default=str)
+    cached = st.session_state.get(key_pdf) or {}
+    if cached.get("signature") != signature:
+        st.session_state.pop(key_pdf, None)
+
+    # Draf memperlihatkan semua unit, tetapi hasil cerapan hanya milik
+    # unit sampel yang benar-benar dicerap dan disimpan.
+    try:
+        sampel = [
+            (i, _status_cerapan_ma_uttp(data, item))
+            for i, item in enumerate(rincian)
+            if item.get("data_cerapan") or item.get("sample_cerapan")
+        ]
+    except ValueError as exc:
+        st.session_state.pop(key_pdf, None)
+        st.error(str(exc))
+        return
+
+    if not rincian or not sampel:
+        st.session_state.pop(key_pdf, None)
+        st.info("Simpan cerapan minimal satu unit sampel sebelum membuat draf.")
+        return
+
+    bermasalah = [(i, hasil) for i, hasil in sampel if hasil != "SAH"]
+    if bermasalah:
+        st.session_state.pop(key_pdf, None)
+        pesan = "; ".join(f"Unit {i + 1}: {hasil}" for i, hasil in bermasalah)
+        st.warning(f"Draf SKHP belum dapat dibuat. Tinjau cerapan sampel: {pesan}.")
+        return
+
+    st.caption(
+        f"{len(rincian)} unit pada lampiran | {len(sampel)} unit sampel dengan hasil SAH. "
+        "Draf untuk pemeriksaan format, bukan penerbitan SKHP resmi."
+    )
+
+    if st.button(
+        "🎫 Buat Draf Sertifikat",
+        type="primary",
+        use_container_width=True,
+        key="uttp_ma_buat_draf_skhp",
+    ):
+        st.session_state.pop(key_pdf, None)
+        try:
+            payload = dict(data, _draft_uttp_meter_air=True)
+            filename = "DRAF_" + format_nama_file_uttp(data, "SKHP_METER_AIR")
+            with TemporaryDirectory(prefix="uttp_draf_ma_") as folder:
+                path = Path(folder) / filename
+                generate_sertifikat_uttp_pdf(payload, str(path))
+                st.session_state[key_pdf] = {
+                    "signature": signature,
+                    "filename": filename,
+                    "pdf": path.read_bytes(),
+                }
+            st.success("Draf sertifikat berhasil dibuat.")
+        except Exception as exc:
+            st.error(f"Gagal membuat draf sertifikat Meter Air: {exc}")
+
+    cached = st.session_state.get(key_pdf)
+    if cached and cached.get("signature") == signature:
+        st.download_button(
+            "⬇️ Download Draf Sertifikat",
+            data=cached["pdf"],
+            file_name=cached["filename"],
+            mime="application/pdf",
+            use_container_width=True,
+            key="uttp_ma_download_draf_skhp",
+        )
+
+
+def render_rincian_meter_air_uttp(index, data_lama, tampilkan_nomor_alat):
+    def field(label, name, contoh=""):
+        return st.text_input(
+            label,
+            value=str(data_lama.get(name) or ""),
+            placeholder=contoh,
+            key=f"uttp_ma_rincian_{name}_{index}",
+        )
+
+    with st.container(border=True):
+        st.markdown(f"### Rincian UTTP {index + 1}")
+        kiri, kanan = st.columns(2)
+        with kiri:
+            st.text_input(
+                "Nama Alat",
+                value="Meter Air",
+                disabled=True,
+                key=f"uttp_ma_rincian_nama_alat_{index}",
+            )
+            merek = field("Merek", "merek")
+            model = field("Model / Tipe", "model_tipe")
+            seri = field("Nomor Seri", "nomor_seri")
+            nomor_alat = (
+                field("Nomor Alat / Nomor Pabrik", "nomor_alat")
+                if tampilkan_nomor_alat else str(data_lama.get("nomor_alat") or "")
+            )
+        with kanan:
+            kapasitas = field("Kapasitas (m³/h) — Q3", "kapasitas")
+            diameter = field("Diameter (mm)", "diameter")
+            st.caption('Acuan pengisian: 0,5" = 12,5 mm | 1" = 25 mm | 1,5" = 45 mm | 2" = 50 mm')
+            opsi_kelas = ["I", "II"]
+            kelas_lama = str(data_lama.get("kelas") or "").strip()
+            key_kelas = f"uttp_ma_rincian_kelas_{index}"
+            if st.session_state.get(key_kelas) not in opsi_kelas:
+                st.session_state[key_kelas] = (
+                    kelas_lama if kelas_lama in opsi_kelas else "II"
+                )
+            kelas = st.selectbox("Kelas", options=opsi_kelas, key=key_kelas)
+            if kelas_lama and kelas_lama not in opsi_kelas:
+                st.warning(f"Kelas sebelumnya: {kelas_lama}. Periksa pilihan kelas I atau II sebelum menyimpan.")
+    return {
+        "_uttp_id": data_lama.get("_uttp_id"),
+        "no": index + 1,
+        "nama_alat": "Meter Air",
+        "merek": merek,
+        "model_tipe": model,
+        "nomor_seri": seri,
+        "nomor_alat": nomor_alat,
+        "kapasitas": kapasitas,
+        "satuan": "m³/h",
+        "diameter": diameter,
+        "satuan_diameter": "mm",
+        "kelas": kelas,
+        "daya_baca": "",
+        "tanpa_daya_baca": True,
+        "nilai_n": None,
+        "nama_pemilik": "",
+        "alamat": "",
+        "sample_cerapan": bool(data_lama.get("sample_cerapan")),
+        "data_cerapan": data_lama.get("data_cerapan") or {},
+    }
+
 
 def run():
     init_uttp_state()
@@ -5455,6 +6918,7 @@ def run():
         opsi_nama_alat = [
             "Timbangan Elektronik",
             "Timbangan",
+            "Meter Air",
         ]
 
 
@@ -5525,6 +6989,20 @@ def run():
                     key="uttp_jumlah_alat_tampil",
                 )
 
+        is_meter_air = nama_alat == "Meter Air"
+
+        # Jenis alat berbeda tidak boleh menggunakan ID pengujian lama.
+        if data_alat_tersimpan and (
+            (nama_alat_tersimpan == "Meter Air") != is_meter_air
+        ):
+            st.warning("Reset form terlebih dahulu untuk mengganti jenis alat dari/ke Meter Air.")
+            st.button(
+                "🔄 Reset Form",
+                key="uttp_reset_ganti_jenis_ma",
+                on_click=reset_form_uttp,
+            )
+            return
+
         daftar_alat_uttp = [
             {
                 "nama_alat": nama_alat,
@@ -5548,297 +7026,331 @@ def run():
         if not isinstance(alat_standar_tersimpan, list):
             alat_standar_tersimpan = []
 
-        opsi_alat_standar = [
-            "M2",
-            "M1",
-            "F2",
-            "F1",
-        ]
-
-        alat_standar = st.multiselect(
-            "Pilih Kelas Anak Timbangan Standar",
-            options=opsi_alat_standar,
-            default=[
-                item
-                for item in alat_standar_tersimpan
-                if item in opsi_alat_standar
-            ],
-            placeholder="Pilih satu atau lebih kelas standar",
-            key="uttp_alat_standar",
-        )
-
-        if alat_standar:
-            st.info(
-                "Standar yang digunakan: "
-                + ", ".join(alat_standar)
+        bejana_data = {}
+        if is_meter_air:
+            pilihan_bus = list(BEJANA_PRESET_UTTP)
+            bus_lama = st.session_state.uttp_saved_data.get(
+                "bejana_volume_nominal", "100 L"
             )
+            if bus_lama not in pilihan_bus:
+                bus_lama = "100 L"
+            volume_bus = st.selectbox(
+                "Kapasitas Bejana Ukur Standar",
+                options=pilihan_bus,
+                index=pilihan_bus.index(bus_lama),
+                key="uttp_ma_bus",
+            )
+            saved_ma = st.session_state.uttp_saved_data
+            if (saved_ma.get("_edit_pengujian_id") is not None
+                    and saved_ma.get("bejana_volume_nominal") == volume_bus):
+                bejana_data = _bejana_cerapan_ma_uttp(saved_ma)
+            else:
+                bejana_data = dict(BEJANA_PRESET_UTTP[volume_bus])
+            alat_standar = [f"Bejana Ukur Standar {volume_bus}"]
+            st.info(f"Standar: {bejana_data['merek']} | {bejana_data['tipe_no_seri']}")
         else:
-            st.warning(
-                "Pilih minimal satu kelas alat standar."
+            opsi_alat_standar = [
+                "M2",
+                "M1",
+                "F2",
+                "F1",
+            ]
+
+            alat_standar = st.multiselect(
+                "Pilih Kelas Anak Timbangan Standar",
+                options=opsi_alat_standar,
+                default=[
+                    item
+                    for item in alat_standar_tersimpan
+                    if item in opsi_alat_standar
+                ],
+                placeholder="Pilih satu atau lebih kelas standar",
+                key="uttp_alat_standar",
             )
+
+            if alat_standar:
+                st.info(
+                    "Standar yang digunakan: "
+                    + ", ".join(alat_standar)
+                )
+            else:
+                st.warning(
+                    "Pilih minimal satu kelas alat standar."
+                )
         # =====================================================
         # ALAT STANDAR UNTUK FORM PEMINJAMAN
         # =====================================================
         st.markdown("---")
         st.subheader("⚖️ Alat Standar untuk Peminjaman")
 
-        st.caption(
-            "Pilih alat standar dan jumlahnya. "
-            "Gunakan tombol Tambah Alat Standar "
-            "untuk menambahkan baris berikutnya."
-        )
-
-        opsi_alat_peminjaman = [
-            "AT 20 kg",
-            "AT 10 kg",
-            "AT 5 kg",
-            "AT 2 kg",
-            "AT 1 kg",
-            "AT M1",
-            "AT F2",
-        ]
-
-        daftar_standar_tersimpan = (
-            st.session_state.uttp_saved_data.get(
-                "daftar_alat_standar_peminjaman",
-                []
+        if is_meter_air:
+            # Satu BUS sesuai pilihan pada data standar pengujian.
+            daftar_alat_standar_peminjaman = [{
+                "jenis_alat": alat_standar[0],
+                "nomor_seri": bejana_data["tipe_no_seri"],
+                "jumlah_angka": 1,
+                "jumlah": "1 Buah",
+                "lama_peminjaman": "1 Hari",
+            }]
+            st.write(f"{alat_standar[0]} — 1 Buah")
+        else:
+            st.caption(
+                "Pilih alat standar dan jumlahnya. "
+                "Gunakan tombol Tambah Alat Standar "
+                "untuk menambahkan baris berikutnya."
             )
-        )
 
-        if not isinstance(
-            daftar_standar_tersimpan,
-            list
-        ):
-            daftar_standar_tersimpan = []
+            opsi_alat_peminjaman = [
+                "AT 20 kg",
+                "AT 10 kg",
+                "AT 5 kg",
+                "AT 2 kg",
+                "AT 1 kg",
+                "AT M1",
+                "AT F2",
+            ]
 
-        if (
-            "uttp_jumlah_baris_alat_standar"
-            not in st.session_state
-        ):
-            st.session_state[
-                "uttp_jumlah_baris_alat_standar"
-            ] = max(
-                1,
-                len(
-                    daftar_standar_tersimpan
+            daftar_standar_tersimpan = (
+                st.session_state.uttp_saved_data.get(
+                    "daftar_alat_standar_peminjaman",
+                    []
                 )
             )
 
-        jumlah_baris_alat_standar = int(
-            st.session_state[
+            if not isinstance(
+                daftar_standar_tersimpan,
+                list
+            ):
+                daftar_standar_tersimpan = []
+
+            if (
                 "uttp_jumlah_baris_alat_standar"
-            ]
-        )
-
-        daftar_alat_standar_peminjaman = []
-
-        for indeks in range(
-            jumlah_baris_alat_standar
-        ):
-
-            data_standar_lama = (
-                daftar_standar_tersimpan[indeks]
-                if (
-                    indeks
-                    < len(
+                not in st.session_state
+            ):
+                st.session_state[
+                    "uttp_jumlah_baris_alat_standar"
+                ] = max(
+                    1,
+                    len(
                         daftar_standar_tersimpan
                     )
-                    and isinstance(
-                        daftar_standar_tersimpan[indeks],
-                        dict
-                    )
-                )
-                else {}
-            )
-
-            alat_lama = str(
-                data_standar_lama.get(
-                    "jenis_alat",
-                    opsi_alat_peminjaman[0]
-                )
-            )
-
-            if alat_lama not in opsi_alat_peminjaman:
-                alat_lama = (
-                    opsi_alat_peminjaman[0]
                 )
 
-            col_alat_std, col_jumlah_std = (
-                st.columns([3, 1])
-            )
-
-            with col_alat_std:
-
-                alat_dipilih = st.selectbox(
-                    f"Alat Standar {indeks + 1}",
-                    options=opsi_alat_peminjaman,
-                    index=(
-                        opsi_alat_peminjaman.index(
-                            alat_lama
-                        )
-                    ),
-                    key=(
-                        f"uttp_jenis_alat_standar_"
-                        f"{indeks}"
-                    ),
-                )
-
-            jumlah_tetap_satu = (
-                alat_dipilih
-                in {
-                    "AT M1",
-                    "AT F2",
-                }
-            )
-
-            with col_jumlah_std:
-
-                if jumlah_tetap_satu:
-
-                    jumlah_dipilih = (
-                        st.number_input(
-                            f"Jumlah {indeks + 1} (set)",
-                            min_value=1,
-                            max_value=1,
-                            value=1,
-                            step=1,
-                            disabled=True,
-                            key=(
-                                "uttp_jumlah_alat_standar_"
-                                f"{indeks}_tetap"
-                            ),
-                        )
-                    )
-
-                else:
-
-                    jumlah_awal = (
-                        data_standar_lama.get(
-                            "jumlah_angka",
-                            1
-                        )
-                    )
-
-                    try:
-                        jumlah_awal = int(
-                            jumlah_awal
-                        )
-                    except (
-                        TypeError,
-                        ValueError
-                    ):
-                        jumlah_awal = 1
-
-                    jumlah_dipilih = (
-                        st.number_input(
-                            f"Jumlah {indeks + 1} (buah)",
-                            min_value=1,
-                            value=max(
-                                1,
-                                jumlah_awal
-                            ),
-                            step=1,
-                            key=(
-                                "uttp_jumlah_alat_standar_"
-                                f"{indeks}"
-                            ),
-                        )
-                    )
-
-            satuan_jumlah = (
-                "Set"
-                if jumlah_tetap_satu
-                else "Buah"
-            )
-
-            daftar_alat_standar_peminjaman.append(
-                {
-                    "jenis_alat": (
-                        alat_dipilih
-                    ),
-                    "nomor_seri": "",
-                    "jumlah_angka": int(
-                        jumlah_dipilih
-                    ),
-                    "jumlah": (
-                        f"{int(jumlah_dipilih)} "
-                        f"{satuan_jumlah}"
-                    ),
-                    "lama_peminjaman": (
-                        "1 Hari"
-                    ),
-                }
-            )
-
-        col_tambah_std, col_hapus_std, _ = (
-            st.columns(
-                [1.5, 1.5, 3]
-            )
-        )
-
-        with col_tambah_std:
-
-            if st.button(
-                "➕ Tambah Alat Standar",
-                key=(
-                    "uttp_tambah_baris_"
-                    "alat_standar"
-                ),
-                use_container_width=True,
-            ):
-
+            jumlah_baris_alat_standar = int(
                 st.session_state[
                     "uttp_jumlah_baris_alat_standar"
-                ] += 1
+                ]
+            )
 
-                st.rerun()
+            daftar_alat_standar_peminjaman = []
 
-        with col_hapus_std:
-
-            if st.button(
-                "➖ Hapus Baris Terakhir",
-                key=(
-                    "uttp_hapus_baris_"
-                    "alat_standar"
-                ),
-                use_container_width=True,
-                disabled=(
-                    jumlah_baris_alat_standar
-                    <= 1
-                ),
+            for indeks in range(
+                jumlah_baris_alat_standar
             ):
 
-                indeks_terakhir = (
+                data_standar_lama = (
+                    daftar_standar_tersimpan[indeks]
+                    if (
+                        indeks
+                        < len(
+                            daftar_standar_tersimpan
+                        )
+                        and isinstance(
+                            daftar_standar_tersimpan[indeks],
+                            dict
+                        )
+                    )
+                    else {}
+                )
+
+                alat_lama = str(
+                    data_standar_lama.get(
+                        "jenis_alat",
+                        opsi_alat_peminjaman[0]
+                    )
+                )
+
+                if alat_lama not in opsi_alat_peminjaman:
+                    alat_lama = (
+                        opsi_alat_peminjaman[0]
+                    )
+
+                col_alat_std, col_jumlah_std = (
+                    st.columns([3, 1])
+                )
+
+                with col_alat_std:
+
+                    alat_dipilih = st.selectbox(
+                        f"Alat Standar {indeks + 1}",
+                        options=opsi_alat_peminjaman,
+                        index=(
+                            opsi_alat_peminjaman.index(
+                                alat_lama
+                            )
+                        ),
+                        key=(
+                            f"uttp_jenis_alat_standar_"
+                            f"{indeks}"
+                        ),
+                    )
+
+                jumlah_tetap_satu = (
+                    alat_dipilih
+                    in {
+                        "AT M1",
+                        "AT F2",
+                    }
+                )
+
+                with col_jumlah_std:
+
+                    if jumlah_tetap_satu:
+
+                        jumlah_dipilih = (
+                            st.number_input(
+                                f"Jumlah {indeks + 1} (set)",
+                                min_value=1,
+                                max_value=1,
+                                value=1,
+                                step=1,
+                                disabled=True,
+                                key=(
+                                    "uttp_jumlah_alat_standar_"
+                                    f"{indeks}_tetap"
+                                ),
+                            )
+                        )
+
+                    else:
+
+                        jumlah_awal = (
+                            data_standar_lama.get(
+                                "jumlah_angka",
+                                1
+                            )
+                        )
+
+                        try:
+                            jumlah_awal = int(
+                                jumlah_awal
+                            )
+                        except (
+                            TypeError,
+                            ValueError
+                        ):
+                            jumlah_awal = 1
+
+                        jumlah_dipilih = (
+                            st.number_input(
+                                f"Jumlah {indeks + 1} (buah)",
+                                min_value=1,
+                                value=max(
+                                    1,
+                                    jumlah_awal
+                                ),
+                                step=1,
+                                key=(
+                                    "uttp_jumlah_alat_standar_"
+                                    f"{indeks}"
+                                ),
+                            )
+                        )
+
+                satuan_jumlah = (
+                    "Set"
+                    if jumlah_tetap_satu
+                    else "Buah"
+                )
+
+                daftar_alat_standar_peminjaman.append(
+                    {
+                        "jenis_alat": (
+                            alat_dipilih
+                        ),
+                        "nomor_seri": "",
+                        "jumlah_angka": int(
+                            jumlah_dipilih
+                        ),
+                        "jumlah": (
+                            f"{int(jumlah_dipilih)} "
+                            f"{satuan_jumlah}"
+                        ),
+                        "lama_peminjaman": (
+                            "1 Hari"
+                        ),
+                    }
+                )
+
+            col_tambah_std, col_hapus_std, _ = (
+                st.columns(
+                    [1.5, 1.5, 3]
+                )
+            )
+
+            with col_tambah_std:
+
+                if st.button(
+                    "➕ Tambah Alat Standar",
+                    key=(
+                        "uttp_tambah_baris_"
+                        "alat_standar"
+                    ),
+                    use_container_width=True,
+                ):
+
                     st.session_state[
                         "uttp_jumlah_baris_alat_standar"
-                    ]
-                    - 1
-                )
+                    ] += 1
 
-                for key in [
-                    (
-                        "uttp_jenis_alat_standar_"
-                        f"{indeks_terakhir}"
+                    st.rerun()
+
+            with col_hapus_std:
+
+                if st.button(
+                    "➖ Hapus Baris Terakhir",
+                    key=(
+                        "uttp_hapus_baris_"
+                        "alat_standar"
                     ),
-                    (
-                        "uttp_jumlah_alat_standar_"
-                        f"{indeks_terakhir}"
+                    use_container_width=True,
+                    disabled=(
+                        jumlah_baris_alat_standar
+                        <= 1
                     ),
-                    (
-                        "uttp_jumlah_alat_standar_"
-                        f"{indeks_terakhir}_tetap"
-                    ),
-                ]:
-                    st.session_state.pop(
-                        key,
-                        None
+                ):
+
+                    indeks_terakhir = (
+                        st.session_state[
+                            "uttp_jumlah_baris_alat_standar"
+                        ]
+                        - 1
                     )
 
-                st.session_state[
-                    "uttp_jumlah_baris_alat_standar"
-                ] -= 1
+                    for key in [
+                        (
+                            "uttp_jenis_alat_standar_"
+                            f"{indeks_terakhir}"
+                        ),
+                        (
+                            "uttp_jumlah_alat_standar_"
+                            f"{indeks_terakhir}"
+                        ),
+                        (
+                            "uttp_jumlah_alat_standar_"
+                            f"{indeks_terakhir}_tetap"
+                        ),
+                    ]:
+                        st.session_state.pop(
+                            key,
+                            None
+                        )
 
-                st.rerun()
+                    st.session_state[
+                        "uttp_jumlah_baris_alat_standar"
+                    ] -= 1
+
+                    st.rerun()
         # =====================================================
         # DAFTAR RINCIAN UTTP
         # =====================================================
@@ -5898,6 +7410,19 @@ def run():
                 and isinstance(rincian_tersimpan[index], dict)
                 else {}
             )
+
+            if is_meter_air:
+                if (
+                    data_lama.get("nama_alat") != "Meter Air"
+                    or index in st.session_state.get("uttp_ma_removed_indices", [])
+                ):
+                    data_lama = {}
+                daftar_rincian_uttp.append(
+                    render_rincian_meter_air_uttp(
+                        index, data_lama, tampilkan_nomor_alat
+                    )
+                )
+                continue
 
             with st.container(border=True):
                 st.markdown(f"### Rincian UTTP {index + 1}")
@@ -6396,6 +7921,20 @@ def run():
                 index_sebelumnya = jumlah_rincian - 1
                 index_baru = jumlah_rincian
 
+                if is_meter_air:
+                    terakhir = daftar_rincian_uttp[-1]
+                    for field in (
+                        "merek", "model_tipe", "kapasitas", "diameter", "kelas"
+                    ):
+                        st.session_state[
+                            f"uttp_ma_rincian_{field}_{index_baru}"
+                        ] = terakhir.get(field, "")
+                    # Unit baru harus mempunyai nomor seri dan nomor alat sendiri.
+                    for field in ("nomor_seri", "nomor_alat"):
+                        st.session_state[f"uttp_ma_rincian_{field}_{index_baru}"] = ""
+                    st.session_state.uttp_jumlah_rincian_alat += 1
+                    st.rerun()
+
                 # Ambil data dari rincian terakhir
                 nama_alat_copy = st.session_state.get(
                     f"uttp_rincian_nama_alat_{index_sebelumnya}",
@@ -6480,6 +8019,14 @@ def run():
                 key="uttp_hapus_rincian",
             ):
                 index_terakhir = jumlah_rincian - 1
+
+                if is_meter_air:
+                    removed = set(st.session_state.get("uttp_ma_removed_indices", []))
+                    removed.add(index_terakhir)
+                    st.session_state["uttp_ma_removed_indices"] = sorted(removed)
+                    for key in list(st.session_state.keys()):
+                        if key.startswith("uttp_ma_rincian_") and key.endswith(f"_{index_terakhir}"):
+                            st.session_state.pop(key, None)
 
                 for key in [
                     f"uttp_rincian_nama_alat_{index_terakhir}",
@@ -6748,6 +8295,9 @@ def run():
                 or "Beban Substitusi Tunggal"
             )
 
+            if is_meter_air:
+                metode_disimpan = ""
+
             lokasi_lama = str(
                 data_sebelumnya.get("lokasi") or ""
             ).strip()
@@ -6789,6 +8339,14 @@ def run():
                     alat_standar
                 ),
                 "tampilkan_nomor_alat": tampilkan_nomor_alat,
+                **({
+                    "bejana_volume_nominal": bejana_data["volume_nominal"],
+                    "bejana_preset": bejana_data,
+                    "_ma_sumber_pengujian_id": data_sebelumnya.get("_ma_sumber_pengujian_id"),
+                    "_ma_revision": data_sebelumnya.get("_ma_revision"),
+                    **({"standar_telusuran": data_sebelumnya["standar_telusuran"]}
+                       if data_sebelumnya.get("standar_telusuran") else {}),
+                } if is_meter_air else {}),
                 # Alat fisik untuk Form Peminjaman
                 "daftar_alat_standar_peminjaman": (
                     daftar_alat_standar_peminjaman
@@ -6844,6 +8402,15 @@ def run():
             ):
                 st.session_state.pop(kunci, None)
 
+            if is_meter_air:
+                st.session_state.pop("uttp_ma_removed_indices", None)
+                # Muat ulang input cerapan dari data tersimpan bila identitas/BUS berubah.
+                for kunci in list(st.session_state.keys()):
+                    if kunci.startswith("uttp_ma_cerapan_") or kunci == "uttp_ma_pilih_pdf_cerapan":
+                        st.session_state.pop(kunci, None)
+                st.session_state["uttp_ma_pdf_files"] = {}
+                st.session_state.pop("uttp_ma_draf_skhp", None)
+                _tandai_perubahan_meter_air_uttp()
             st.session_state.uttp_generated_files = {}
 
             # Data form baru / hasil edit belum dikirim ke database
@@ -6985,7 +8552,9 @@ def run():
                             f"{satuan_preview}"
                         )
 
-                        if not item.get(
+                        if nama_alat_preview == "Meter Air":
+                            st.write(f"**Diameter:** {item.get('diameter', '-')} mm")
+                        elif not item.get(
                             "tanpa_daya_baca",
                             False
                         ):
@@ -7096,6 +8665,12 @@ def run():
                 )
 
         st.markdown("---")
+
+        if data.get("nama_alat") == "Meter Air":
+            render_form_peminjaman_meter_air_uttp(data)
+            render_generate_cerapan_meter_air_uttp(data)
+            render_simpan_meter_air_uttp(data)
+            return
 
         sudah_disimpan_db = bool(
             st.session_state.get(
@@ -7661,6 +9236,10 @@ def run():
             {},
         ) or {}
 
+        if data_cerapan_hal.get("nama_alat") == "Meter Air":
+            render_halaman_cerapan_meter_air_uttp(data_cerapan_hal)
+            return
+
         daftar_rincian_hal = list(
             data_cerapan_hal.get("daftar_rincian_uttp", []) or []
         )
@@ -7943,6 +9522,8 @@ def run():
                     f"{pengujian.get('nomor_sertifikat', '')}"
                 )
 
+                if detail.get("subjenis_uttp_umum") == "Meter Air":
+                    label += " | Meter Air"
                 opsi_pengujian[
                     label
                 ] = pengujian
@@ -8046,6 +9627,11 @@ def run():
                         )
                     )
 
+                if detail.get("subjenis_uttp_umum") == "Meter Air":
+                    st.write(f"**Standar:** Bejana Ukur Standar {detail.get('bejana_volume_nominal', '-')}")
+                    st.write(f"**Berlaku sampai:** {pengujian.get('berlaku_sampai', '-')}")
+                    st.caption(f"Status SKHP: {detail.get('status_skhp_uttp_meter_air', 'BELUM_TERBIT')}")
+
                 st.markdown(
                     "### Daftar Rincian UTTP"
                 )
@@ -8057,6 +9643,42 @@ def run():
                     )
                     or []
                 )
+
+                if detail.get("subjenis_uttp_umum") == "Meter Air":
+                    fields = [
+                        ("no", "No."), ("nama_alat", "Nama Alat"),
+                        ("merek", "Merek"), ("model_tipe", "Model / Tipe"),
+                        ("nomor_seri", "Nomor Seri"),
+                    ]
+                    if detail.get("tampilkan_nomor_alat"):
+                        fields.append(("nomor_alat", "Nomor Alat"))
+                    fields.extend([
+                        ("kapasitas", "Kapasitas (m³/h)"),
+                        ("diameter", "Diameter (mm)"), ("kelas", "Kelas"),
+                        ("hasil_cerapan", "Hasil Cerapan Unit"),
+                    ])
+                    st.dataframe(
+                        pd.DataFrame([{label: item.get(k, "") for k, label in fields}
+                                      for item in daftar_rincian]),
+                        use_container_width=True, hide_index=True,
+                    )
+                    status_ma = detail.get("status_skhp_uttp_meter_air") or "BELUM_TERBIT"
+                    if str(status_ma).startswith("DIPROSES"):
+                        st.warning("Pengujian sedang diproses atau belum selesai. Periksa Supabase sebelum melanjutkan.")
+                        return
+                    render_unduh_skhp_riwayat_meter_air_uttp(pengujian)
+                    col_edit_ma, col_baru_ma = st.columns(2)
+                    with col_edit_ma:
+                        label_edit = ("✏️ Edit Pengujian" if status_ma == "TERBIT"
+                                      else "✏️ Edit / Terbitkan SKHP")
+                        st.button(label_edit, type="primary", use_container_width=True,
+                            key=f"uttp_ma_edit_{pengujian['id']}",
+                            on_click=gunakan_data_lama_untuk_edit_uttp, args=(pengujian,))
+                    with col_baru_ma:
+                        st.button("➕ Pengujian Baru", use_container_width=True,
+                            key=f"uttp_ma_baru_{pengujian['id']}",
+                            on_click=gunakan_riwayat_untuk_pengujian_baru_uttp, args=(pengujian,))
+                    return
 
                 if daftar_rincian:
 
