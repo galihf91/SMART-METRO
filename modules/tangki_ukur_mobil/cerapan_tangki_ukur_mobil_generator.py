@@ -343,20 +343,20 @@ def generate_cerapan_tangki_ukur_mobil_pdf(data, filename):
             ""
         )
     ).strip()
-    
+
     if isi_nominal_raw:
-    
+
         bagian_nominal = [
             item.strip()
             for item in isi_nominal_raw.split("/")
             if item.strip()
         ]
-    
+
         isi_nominal = " / ".join(
             f"{_fmt_number(item)} L"
             for item in bagian_nominal
         )
-    
+
     else:
         isi_nominal = ""
 
